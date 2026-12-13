@@ -1,0 +1,2 @@
+I want to make a cloud synced rust based notes taking app for both android and windows allowing real time collaboration
+and features, my budget is around 50000 annually

@@ -1,0 +1,28 @@
+{
+  "name": "Rust Cloud-Synced Collaborative Notes App",
+  "budget_inr_per_month": 4166.67,
+  "budget_source": "user_provided",
+  "budget_note": "User provided an annual budget of 50000 INR, which calculates to approximately 4166.67 INR per month.",
+  "description": "I want to make a cloud synced rust based notes taking app for both android and windows allowing real time collaboration and features.",
+  "tech_stack": {
+    "backend": "rust",
+    "mobile": "android",
+    "desktop": "windows"
+  },
+  "non_functional_requirements": [
+    "Cloud synchronization",
+    "Real-time collaboration"
+  ],
+  "scale_assumptions": {
+    "expected_users": "1,000 active users (inferred)",
+    "traffic_pattern": "moderate concurrent real-time editing traffic (inferred)",
+    "hosting_preference": "cloud-agnostic (inferred)"
+  },
+  "cloud_components": {
+    "compute": "Managed Kubernetes or App Service for real-time collaboration backend (inferred)",
+    "database": "Managed PostgreSQL with WebSocket support for real-time sync (inferred)",
+    "storage": "Object storage for user note attachments and backups (inferred)",
+    "networking": "Global CDN and load balancer for low-latency sync (inferred)",
+    "monitoring": "Application performance monitoring and error tracking (inferred)"
+  }
+}
