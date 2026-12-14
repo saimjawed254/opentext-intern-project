@@ -35,6 +35,11 @@ class Settings:
         """Path to the extracted project profile JSON file."""
         return self.data_dir / "project_profile.json"
 
+    @property
+    def mock_billing_path(self) -> Path:
+        """Path to the generated synthetic billing JSON file."""
+        return self.data_dir / "mock_billing.json"
+
 
 def _parse_int(value: str, env_name: str) -> int:
     try:

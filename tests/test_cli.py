@@ -119,10 +119,10 @@ def test_run_cli_option_1_refines_when_user_adds_clarification(tmp_path: Path) -
     assert "Use GCP and ~10k users" in saved_desc
 
 
-def test_run_cli_handles_coming_soon_and_invalid_choices(tmp_path: Path) -> None:
+def test_run_cli_option_2_requires_profile_first(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
     session = Mock(spec=requests.Session)
-    inputs = iter(["2", "99", "5"])
+    inputs = iter(["2", "3", "99", "5"])
     outputs: list[str] = []
 
     run_cli(
@@ -133,6 +133,61 @@ def test_run_cli_handles_coming_soon_and_invalid_choices(tmp_path: Path) -> None
     )
 
     joined = "\n".join(outputs)
+    assert "[Error]" in joined
+    assert "Run Option 1 first" in joined
     assert "[Coming Soon]" in joined
     assert "[Invalid choice]" in joined
     assert "Goodbye!" in joined
+
+
+def test_run_cli_option_2_generates_billing_summary(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    settings.project_profile_path.write_text(
+        json.dumps(_sample_profile(), indent=2),
+        encoding="utf-8",
+    )
+
+    cats = ["compute", "database", "storage", "networking", "monitoring"]
+    billing_payload = {
+        "records": [
+            {
+                "month": "2026-12",
+                "category": cats[i % 5],
+                "service": f"AWS-{cats[i % 5]}",
+                "resource_id": f"res-{i + 1:02d}",
+                "region": "ap-south-1",
+                "usage_type": "on-demand",
+                "usage_quantity": 100,
+                "unit": "hours",
+                "cost_inr": 400,
+                "desc": f"Item {i + 1}",
+            }
+            for i in range(12)
+        ]
+    }
+    response = Mock(spec=requests.Response)
+    response.status_code = 200
+    response.json.return_value = {
+        "choices": [{"message": {"content": json.dumps(billing_payload)}}]
+    }
+    session = Mock(spec=requests.Session)
+    session.post.return_value = response
+
+    inputs = iter(["2", "5"])
+    outputs: list[str] = []
+
+    run_cli(
+        settings=settings,
+        llm_client=LLMClient(settings, session=session),
+        input_fn=lambda _: next(inputs),
+        output_fn=outputs.append,
+    )
+
+    joined = "\n".join(outputs)
+    assert "Synthetic Billing Report (12 records | 2026-12)" in joined
+    assert "Total Billing  : INR 4800.00" in joined
+    assert "UNDER budget by INR 200.00" in joined
+    assert "res-01" in joined
+    assert "Item 12" in joined
+    assert settings.mock_billing_path.is_file()

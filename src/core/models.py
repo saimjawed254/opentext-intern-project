@@ -15,25 +15,38 @@ REQUIRED_CLOUD_CATEGORIES = (
     "networking",
     "monitoring",
 )
+MIN_BILLING_RECORDS = 12
+MAX_BILLING_RECORDS = 20
+_MONTH_PATTERN = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
 
-def _require_non_empty_str(data: dict[str, Any], field_name: str) -> str:
+def _require_non_empty_str(
+    data: dict[str, Any],
+    field_name: str,
+    context: str = "",
+) -> str:
     value = data.get(field_name)
     if not isinstance(value, str) or not value.strip():
+        prefix = f"{context}: " if context else ""
         raise LLMResponseError(
-            f"Invalid '{field_name}': expected a non-empty string, got {value!r}."
+            f"{prefix}Invalid '{field_name}': expected a non-empty string, got {value!r}."
         )
     return value.strip()
 
 
-def _parse_positive_budget(value: Any) -> int | float:
+def _parse_positive_number(
+    value: Any,
+    field_name: str,
+    context: str = "",
+) -> int | float:
+    prefix = f"{context}: " if context else ""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise LLMResponseError(
-            f"Invalid 'budget_inr_per_month': expected a positive number, got {value!r}."
+            f"{prefix}Invalid '{field_name}': expected a positive number, got {value!r}."
         )
     if math.isnan(value) or math.isinf(value) or value <= 0:
         raise LLMResponseError(
-            f"Invalid 'budget_inr_per_month': must be greater than 0, got {value!r}."
+            f"{prefix}Invalid '{field_name}': must be greater than 0, got {value!r}."
         )
     if float(value).is_integer():
         return int(value)
@@ -125,7 +138,7 @@ class ProjectProfile:
             )
 
         name = _require_non_empty_str(data, "name")
-        budget = _parse_positive_budget(data.get("budget_inr_per_month"))
+        budget = _parse_positive_number(data.get("budget_inr_per_month"), "budget_inr_per_month")
 
         budget_source = _require_non_empty_str(data, "budget_source")
         if budget_source not in VALID_BUDGET_SOURCES:
@@ -164,3 +177,97 @@ class ProjectProfile:
     def to_dict(self) -> dict[str, Any]:
         """Convert profile into a JSON-serializable dictionary."""
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class BillingRecord:
+    """Single synthetic monthly cloud billing line item."""
+
+    month: str
+    category: str
+    service: str
+    resource_id: str
+    region: str
+    usage_type: str
+    usage_quantity: int | float
+    unit: str
+    cost_inr: int | float
+    desc: str
+
+    @classmethod
+    def from_dict(cls, data: Any, index: int = 0) -> "BillingRecord":
+        """Validate and build a BillingRecord from a parsed JSON object."""
+        context = f"Record #{index + 1}"
+        if not isinstance(data, dict):
+            raise LLMResponseError(
+                f"{context}: expected a JSON object, got {type(data).__name__}."
+            )
+
+        month = _require_non_empty_str(data, "month", context=context)
+        if not _MONTH_PATTERN.match(month):
+            raise LLMResponseError(
+                f"{context}: Invalid 'month' {month!r}; expected YYYY-MM format."
+            )
+
+        category = _require_non_empty_str(data, "category", context=context).lower()
+        if category not in REQUIRED_CLOUD_CATEGORIES:
+            raise LLMResponseError(
+                f"{context}: Invalid 'category' {category!r}; "
+                f"expected one of {list(REQUIRED_CLOUD_CATEGORIES)}."
+            )
+
+        return cls(
+            month=month,
+            category=category,
+            service=_require_non_empty_str(data, "service", context=context),
+            resource_id=_require_non_empty_str(data, "resource_id", context=context),
+            region=_require_non_empty_str(data, "region", context=context),
+            usage_type=_require_non_empty_str(data, "usage_type", context=context),
+            usage_quantity=_parse_positive_number(
+                data.get("usage_quantity"), "usage_quantity", context=context
+            ),
+            unit=_require_non_empty_str(data, "unit", context=context),
+            cost_inr=_parse_positive_number(
+                data.get("cost_inr"), "cost_inr", context=context
+            ),
+            desc=_require_non_empty_str(data, "desc", context=context),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert billing record into a JSON-serializable dictionary."""
+        return asdict(self)
+
+
+def validate_billing_records(raw_data: Any) -> list[BillingRecord]:
+    """Validate 12-20 synthetic billing records covering all 5 cloud categories."""
+    if isinstance(raw_data, dict):
+        if "records" not in raw_data:
+            raise LLMResponseError("Missing required field 'records' in billing JSON output.")
+        raw_records = raw_data["records"]
+    else:
+        raw_records = raw_data
+
+    if not isinstance(raw_records, list):
+        raise LLMResponseError(
+            f"Invalid billing output: expected a list of records, got {type(raw_records).__name__}."
+        )
+
+    count = len(raw_records)
+    if not MIN_BILLING_RECORDS <= count <= MAX_BILLING_RECORDS:
+        raise LLMResponseError(
+            f"Expected {MIN_BILLING_RECORDS}-{MAX_BILLING_RECORDS} billing records, got {count}."
+        )
+
+    records = [BillingRecord.from_dict(item, index=idx) for idx, item in enumerate(raw_records)]
+    present_categories = {record.category for record in records}
+    missing_categories = [
+        cat for cat in REQUIRED_CLOUD_CATEGORIES if cat not in present_categories
+    ]
+    if missing_categories:
+        raise LLMResponseError(
+            "Billing records must cover all 5 categories; missing: "
+            + ", ".join(missing_categories)
+            + "."
+        )
+
+    return records

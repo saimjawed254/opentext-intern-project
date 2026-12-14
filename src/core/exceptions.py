@@ -19,3 +19,7 @@ class LLMResponseError(CostOptimizerError):
 
 class ProfileExtractionError(CostOptimizerError):
     """Raised when project profile extraction cannot proceed or save."""
+
+
+class BillingGenerationError(CostOptimizerError):
+    """Raised when synthetic billing generation cannot proceed or save."""
