@@ -1,12 +1,12 @@
 """Stage 1: Extract a structured ProjectProfile exclusively via LLM."""
 
-import json
 from pathlib import Path
 
 from src.core.config import Settings
 from src.core.exceptions import ProfileExtractionError
 from src.core.llm_client import LLMClient
 from src.core.models import ProjectProfile
+from src.core.storage import write_json
 from src.pipeline.prompts import PROFILE_SYSTEM_PROMPT, build_profile_user_prompt
 
 
@@ -22,10 +22,7 @@ def save_project_description(description: str, output_path: Path) -> Path:
 
 def save_project_profile(profile: ProjectProfile, output_path: Path) -> Path:
     """Serialize a validated ProjectProfile to formatted JSON on disk."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(profile.to_dict(), indent=2, ensure_ascii=False)
-    output_path.write_text(serialized + "\n", encoding="utf-8")
-    return output_path
+    return write_json(profile.to_dict(), output_path)
 
 
 def _run_extraction(

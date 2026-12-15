@@ -9,9 +9,15 @@ from dotenv import load_dotenv
 from src.core.exceptions import ConfigurationError
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
-DEFAULT_MODEL = "gemini-3.5-flash-lite"
-PLACEHOLDER_KEYS = {"", "your_gemini_api_key_here", "your_api_key_here", "hf_your_token_here"}
+DEFAULT_BASE_URL = "https://api.groq.com/openai/v1"
+DEFAULT_MODEL = "openai/gpt-oss-20b"
+PLACEHOLDER_KEYS = {
+    "",
+    "your_groq_api_key_here",
+    "your_gemini_api_key_here",
+    "your_api_key_here",
+    "hf_your_token_here",
+}
 
 
 @dataclass(frozen=True)
@@ -24,6 +30,7 @@ class Settings:
     llm_timeout_seconds: int
     llm_temperature: float
     data_dir: Path
+    llm_reasoning_effort: str = ""
 
     @property
     def project_description_path(self) -> Path:
@@ -39,6 +46,11 @@ class Settings:
     def mock_billing_path(self) -> Path:
         """Path to the generated synthetic billing JSON file."""
         return self.data_dir / "mock_billing.json"
+
+    @property
+    def cost_report_path(self) -> Path:
+        """Path to the generated cost optimization report JSON file."""
+        return self.data_dir / "cost_optimization_report.json"
 
 
 def _parse_int(value: str, env_name: str) -> int:
@@ -80,7 +92,7 @@ def load_settings(require_api_key: bool = True, env_file: Path | None = None) ->
     if not model:
         raise ConfigurationError("LLM_MODEL cannot be empty.")
 
-    timeout_seconds = _parse_int(os.getenv("LLM_TIMEOUT_SECONDS", "45"), "LLM_TIMEOUT_SECONDS")
+    timeout_seconds = _parse_int(os.getenv("LLM_TIMEOUT_SECONDS", "20"), "LLM_TIMEOUT_SECONDS")
     if timeout_seconds <= 0:
         raise ConfigurationError("LLM_TIMEOUT_SECONDS must be greater than 0.")
 
@@ -88,10 +100,12 @@ def load_settings(require_api_key: bool = True, env_file: Path | None = None) ->
     if not 0.0 <= temperature <= 2.0:
         raise ConfigurationError("LLM_TEMPERATURE must be between 0.0 and 2.0.")
 
-    raw_data_dir = os.getenv("DATA_DIR", "samples").strip() or "samples"
+    raw_data_dir = os.getenv("DATA_DIR", "data").strip() or "data"
     data_path = Path(raw_data_dir)
     if not data_path.is_absolute():
         data_path = PROJECT_ROOT / data_path
+
+    reasoning_effort = os.getenv("LLM_REASONING_EFFORT", "").strip().lower()
 
     return Settings(
         llm_base_url=base_url,
@@ -100,4 +114,5 @@ def load_settings(require_api_key: bool = True, env_file: Path | None = None) ->
         llm_timeout_seconds=timeout_seconds,
         llm_temperature=temperature,
         data_dir=data_path,
+        llm_reasoning_effort=reasoning_effort,
     )

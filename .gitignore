@@ -1,6 +1,9 @@
 # Environment & secrets
 .env
 
+# Runtime working artifacts (submission samples live in samples/)
+data/
+
 # Assignment PDF in root
 *.pdf
 

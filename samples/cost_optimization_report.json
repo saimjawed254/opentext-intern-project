@@ -1,0 +1,139 @@
+{
+  "project_name": "Food Delivery App",
+  "analysis": {
+    "total_monthly_cost": 41800,
+    "budget": 50000,
+    "budget_variance": -8200,
+    "service_costs": {
+      "Managed PostgreSQL": 18000,
+      "Managed Compute": 10800,
+      "Cloud Monitoring": 4700,
+      "Object Storage": 3500,
+      "CDN": 3000,
+      "Load Balancer": 1800
+    },
+    "high_cost_services": {
+      "Managed PostgreSQL": 18000,
+      "Managed Compute": 10800
+    },
+    "is_over_budget": false
+  },
+  "recommendations": [
+    {
+      "title": "Migrate PostgreSQL to Self-Hosted on Open Source",
+      "service": "Managed PostgreSQL",
+      "current_cost": 18000,
+      "potential_savings": 9000,
+      "recommendation_type": "alternative_provider",
+      "description": "Running PostgreSQL on a self-hosted VM or Kubernetes cluster eliminates the managed service premium while retaining full control. For 10k users, a single high‑spec instance can handle the load, reducing cost by ~50%. Trade‑off: increased operational overhead for backups, patching, and high‑availability setup.",
+      "implementation_effort": "medium",
+      "risk_level": "medium",
+      "steps": [
+        "Provision a high‑spec VM or Kubernetes node in a cost‑effective region",
+        "Deploy PostgreSQL with automated backups and replication",
+        "Migrate data using pg_dump/pg_restore and verify consistency"
+      ],
+      "cloud_providers": [
+        "Open Source"
+      ]
+    },
+    {
+      "title": "Switch to Spot/Preemptible Compute for API Workers",
+      "service": "Managed Compute",
+      "current_cost": 10800,
+      "potential_savings": 3600,
+      "recommendation_type": "right_sizing",
+      "description": "Background workers can tolerate brief interruptions; using spot/preemptible instances cuts compute cost by ~33%. The savings offset the risk of occasional instance termination.",
+      "implementation_effort": "low",
+      "risk_level": "low",
+      "steps": [
+        "Identify worker workloads that are non‑critical",
+        "Configure spot instance requests with automatic restart",
+        "Monitor termination notices and implement graceful shutdown"
+      ],
+      "cloud_providers": [
+        "AWS",
+        "GCP",
+        "Azure"
+      ]
+    },
+    {
+      "title": "Consolidate CDN Traffic to Cloudflare Free Tier",
+      "service": "CDN",
+      "current_cost": 3000,
+      "potential_savings": 1500,
+      "recommendation_type": "free_tier",
+      "description": "Cloudflare’s free tier supports 1TB/month of global CDN, sufficient for static assets and images. Switching reduces CDN spend by 50% while maintaining low latency.",
+      "implementation_effort": "low",
+      "risk_level": "low",
+      "steps": [
+        "Create Cloudflare account and add domain",
+        "Configure DNS to point to Cloudflare proxy",
+        "Update application URLs to use Cloudflare CDN endpoints"
+      ],
+      "cloud_providers": [
+        "Free Tier"
+      ]
+    },
+    {
+      "title": "Move Object Storage to S3-Compatible Open Source (MinIO)",
+      "service": "Object Storage",
+      "current_cost": 3500,
+      "potential_savings": 1750,
+      "recommendation_type": "alternative_provider",
+      "description": "Hosting MinIO on a single VM or Kubernetes pod eliminates storage provider fees. For 700GB/month, cost drops by ~50% while retaining S3 API compatibility.",
+      "implementation_effort": "medium",
+      "risk_level": "medium",
+      "steps": [
+        "Deploy MinIO on a low‑cost VM",
+        "Configure bucket policies and lifecycle rules",
+        "Update application to point to MinIO endpoint"
+      ],
+      "cloud_providers": [
+        "Open Source"
+      ]
+    },
+    {
+      "title": "Implement Cost‑Effective Load Balancing with NGINX Ingress",
+      "service": "Load Balancer",
+      "current_cost": 1800,
+      "potential_savings": 900,
+      "recommendation_type": "alternative_provider",
+      "description": "NGINX Ingress Controller on Kubernetes or a single VM replaces the managed LB, cutting cost by 50%. It offers similar traffic distribution with added flexibility.",
+      "implementation_effort": "medium",
+      "risk_level": "medium",
+      "steps": [
+        "Deploy NGINX Ingress on existing cluster",
+        "Configure TLS termination and routing rules",
+        "Migrate traffic from existing LB to Ingress"
+      ],
+      "cloud_providers": [
+        "Open Source"
+      ]
+    },
+    {
+      "title": "Optimize Cloud Monitoring with OpenTelemetry & Loki",
+      "service": "Cloud Monitoring",
+      "current_cost": 4700,
+      "potential_savings": 2350,
+      "recommendation_type": "alternative_provider",
+      "description": "OpenTelemetry for metrics and Loki for logs are open‑source and free. They reduce monitoring spend by 50% while providing comparable observability.",
+      "implementation_effort": "medium",
+      "risk_level": "medium",
+      "steps": [
+        "Install OpenTelemetry Collector on application nodes",
+        "Configure exporters to push metrics to Prometheus",
+        "Deploy Loki for log aggregation and set retention policies"
+      ],
+      "cloud_providers": [
+        "Open Source"
+      ]
+    }
+  ],
+  "summary": {
+    "total_potential_savings": 19100,
+    "savings_percentage": 45.69,
+    "recommendations_count": 6,
+    "high_impact_recommendations": 1
+  }
+}

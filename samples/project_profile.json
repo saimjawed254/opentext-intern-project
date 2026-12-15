@@ -1,28 +1,31 @@
 {
-  "name": "Rust Cloud-Synced Collaborative Notes App",
-  "budget_inr_per_month": 4166.67,
+  "name": "Food Delivery App",
+  "budget_inr_per_month": 50000,
   "budget_source": "user_provided",
-  "budget_note": "User provided an annual budget of 50000 INR, which calculates to approximately 4166.67 INR per month.",
-  "description": "I want to make a cloud synced rust based notes taking app for both android and windows allowing real time collaboration and features.",
+  "budget_note": "User specified ₹50,000 per month",
+  "description": "A food delivery application targeting 10,000 monthly users.",
   "tech_stack": {
-    "backend": "rust",
-    "mobile": "android",
-    "desktop": "windows"
+    "backend": "Node.js",
+    "database": "PostgreSQL",
+    "storage": "Object Storage (images)",
+    "monitoring": "Metrics, Logs & Uptime Monitoring",
+    "analytics": "Usage & Event Telemetry Analytics"
   },
   "non_functional_requirements": [
-    "Cloud synchronization",
-    "Real-time collaboration"
+    "scalability",
+    "cost efficiency",
+    "uptime monitoring"
   ],
   "scale_assumptions": {
-    "expected_users": "1,000 active users (inferred)",
-    "traffic_pattern": "moderate concurrent real-time editing traffic (inferred)",
+    "expected_users": "10,000",
+    "traffic_pattern": "moderate, peak during meal times",
     "hosting_preference": "cloud-agnostic (inferred)"
   },
   "cloud_components": {
-    "compute": "Managed Kubernetes or App Service for real-time collaboration backend (inferred)",
-    "database": "Managed PostgreSQL with WebSocket support for real-time sync (inferred)",
-    "storage": "Object storage for user note attachments and backups (inferred)",
-    "networking": "Global CDN and load balancer for low-latency sync (inferred)",
-    "monitoring": "Application performance monitoring and error tracking (inferred)"
+    "compute": "Compute instances (Node.js) (inferred)",
+    "database": "PostgreSQL (user-specified)",
+    "storage": "Object Storage (images) (user-specified)",
+    "networking": "CDN/proxy (inferred)",
+    "monitoring": "Metrics, Logs & Uptime Monitoring (user-specified)"
   }
 }

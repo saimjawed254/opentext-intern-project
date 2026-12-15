@@ -34,19 +34,22 @@ Extraction rules:
 2. budget_inr_per_month:
    - Always output a positive number (no currency symbols, commas, or strings).
    - Normalize shorthands (e.g., "50k" -> 50000, "1.5 lakh" -> 150000, "₹3,000" -> 3000).
-   - If the user states an annual budget, divide by 12. If stated in another currency (e.g., USD), convert to approximate INR (~85 INR/USD) and mention the conversion in budget_note.
+   - If the user states an annual budget, divide by 12. If stated in another currency (e.g., USD), convert to INR using current exchange rates and mention the conversion rate in budget_note.
    - When the user provided a budget (including updated clarifications), set "budget_source" to "user_provided" and summarize it in "budget_note".
    - If NO budget is mentioned anywhere, estimate a realistic, optimal standard monthly INR budget suitable for this workload and scale, set "budget_source" to "llm_estimated", and set "budget_note" to clearly state that the budget was not mentioned so a standard monthly INR budget was estimated for this kind of task.
-3. description: Perform light cleanup only (normalize whitespace, line breaks, and obvious typos, and integrate any additional clarifications cleanly). Do NOT omit or alter the user's core intent.
-4. tech_stack: Extract ONLY technologies or platforms explicitly mentioned by the user. Prefer canonical snake_case keys when applicable: "frontend", "backend", "mobile", "desktop", "database", "cache", "storage", "proxy", "hosting", "monitoring", "analytics". Do NOT invent unmentioned technologies here.
-5. non_functional_requirements: List stated non-functional requirements (e.g., "Scalability", "Cost efficiency", "Real-time collaboration", "Cloud synchronization"). Return [] if none are mentioned.
+3. description: Summarize the product's core purpose, domain, and user intent in concise third-person prose (e.g., "A scalable food delivery platform serving ~10k monthly users."). Exclude raw budget figures, tech-stack lists, and NFR labels since those are stored in their own fields.
+4. tech_stack: Extract explicitly mentioned technologies and platforms (e.g., "Play Store" -> "mobile": "Android", "App Store" -> "mobile": "iOS"). Prefer canonical snake_case keys: "frontend", "backend", "mobile", "desktop", "database", "cache", "storage", "proxy", "hosting", "monitoring", "analytics".
+   - NEVER echo a key name or copy vague/adjective-only capability phrases (e.g., never output "monitoring": "monitoring", "analytics": "basic analytics", or "storage": "storage").
+   - Whenever the user describes ANY capability without naming a specific tool/vendor, expand it into a concrete, provider-neutral technical descriptor of that layer (e.g., "storage": "Object Storage (images & media)", "monitoring": "Metrics, Logs & Uptime Monitoring", "analytics": "Usage & Event Telemetry Analytics"). Do NOT invent proprietary cloud vendors or frameworks here.
+5. non_functional_requirements: List stated NFRs plus any directly implied scale/availability goals (e.g., "High scalability", "High availability", "Low latency" if aiming for top store ranking or large public scale). Return [] only if none are stated or implied.
 6. scale_assumptions:
    - Always include all 3 keys: "expected_users", "traffic_pattern", "hosting_preference".
-   - Use user-provided values when present; otherwise infer a sensible baseline for the project type and mark it "(inferred)".
+   - If not stated by the user, reason directly from the product category, target market, and ambition in the description (e.g., consumer app-store leader vs. regional business tool vs. early MVP) to estimate a realistic user base and traffic shape, and tag inferred values "(inferred)".
+   - Ensure expected_users, traffic_pattern, cloud_components, and any llm_estimated budget_inr_per_month are mutually consistent.
 7. cloud_components:
    - Always include all 5 keys: "compute", "database", "storage", "networking", "monitoring".
    - Map user-mentioned services first (tagged "(user-specified)").
-   - Where the user gave a high-level idea without naming infrastructure, infer the realistic cloud component needed to support the described features (tagged "(inferred)") so downstream cost estimation is faithful to the workload.
+   - For omitted layers, name concrete, scale-appropriate cloud components directly (tagged "(inferred)") matching expected_users—NEVER write filler like "No specific service mentioned".
 """
 
 
@@ -75,26 +78,23 @@ Required JSON schema:
       "usage_quantity": <positive number>,
       "unit": "<hours | vCPU-hours | GB | GB-month | requests | zones | checks | metrics>",
       "cost_inr": <positive number in INR>,
-      "desc": "<short description of what this resource runs>"
+      "desc": "<required non-empty description of what this resource runs>"
     }
   ]
 }
 
 Generation rules:
-1. Count & Distribution (CRITICAL): Output EXACTLY 15 records (must be strictly between 12 and 20, never fewer than 12). Use this exact breakdown across all 5 categories:
-   - "compute": 3 to 4 records (e.g., main app/API compute, worker/WebSocket process, container registry or staging runtime)
-   - "database": 3 records (e.g., DB instance compute hours, allocated DB storage GB-month, automated backups/snapshots)
-   - "storage": 2 to 3 records (e.g., object storage capacity, storage API requests, backup/archive storage)
-   - "networking": 3 to 4 records (e.g., load balancer/API gateway, outbound data transfer egress, DNS/CDN)
-   - "monitoring": 2 to 3 records (e.g., log ingestion, metrics/dashboards, uptime checks/alerts)
-2. Workload & Provider Alignment:
+1. Count & Distribution (CRITICAL): Output strictly between 12 and 20 records (never fewer than 12 or more than 20), distributed across ALL 5 categories ("compute", "database", "storage", "networking", "monitoring") proportionally to the workload's cloud_components.
+2. Exact Field Names (CRITICAL): Every single record MUST include ALL 10 non-empty keys (`month`, `category`, `service`, `resource_id`, `region`, `usage_type`, `usage_quantity`, `unit`, `cost_inr`, `desc`). Use the exact key `"desc"` (NOT `"description"` or null).
+3. Workload & Provider Alignment:
    - Map directly to the project's tech_stack, scale_assumptions, and cloud_components.
-   - If hosting_preference specifies AWS, GCP, or Azure, use that provider's realistic services, resource_id prefixes, and India/nearby regions (e.g., ap-south-1 for AWS, asia-south1 for GCP, centralindia for Azure).
-   - If hosting_preference is cloud-agnostic, use consistent provider-neutral service names and resource_ids (e.g., "compute-api-01", "pg-db-primary", "obj-store-01", "lb-gateway-01" in "india-south")—do NOT mix AWS (`rds-`, `s3-`) and Azure (`aks-`, `centralindia`) prefixes together.
-3. Realistic, Budget-Aware Costing:
-   - Price each line item realistically in INR for the stated expected_users and traffic_pattern.
-   - Keep total monthly cost realistic for the workload anchored near budget_inr_per_month (typically ~85% to ~135% of budget_inr_per_month; if the requested features or always-on 24/7 resources exceed a tight budget, reflect that realistically rather than artificially shrinking everything).
-   - Ensure usage_quantity, unit, and usage_type match accurately (e.g., 720 hours/month for an always-on instance, GB-month for storage, GB for egress/logs, zones for DNS hosted zones, checks for uptime checks).
+   - If hosting_preference specifies AWS, GCP, or Azure, use that provider's realistic service names (e.g., "EC2", "RDS", "S3", "CloudFront", "CloudWatch"), distinct resource_id prefixes, and India/nearby regions (e.g., ap-south-1 for AWS, asia-south1 for GCP, centralindia for Azure).
+   - If hosting_preference is cloud-agnostic, use clean logical service names (e.g., "Managed Compute", "Managed PostgreSQL", "Object Storage", "Load Balancer", "CDN", "Cloud Monitoring") and distinct resource_ids (e.g., "i-app-api-01", "db-pg-primary-01", "bkt-media-01", "lb-gateway-01" in "india-south")—never duplicate resource_id into service, and do NOT mix AWS (`rds-`, `s3-`) and Azure (`aks-`, `centralindia`) prefixes together.
+   - Reuse the same logical "service" name across related resources (e.g., two API servers share "service": "Managed Compute" with distinct resource_ids) so service_costs groups cleanly by service.
+4. Realistic, Research-Based Costing:
+   - Derive usage quantities and unit pricing directly from the project's expected_users, traffic_pattern, and cloud_components using realistic cloud pricing in INR.
+   - Reflect true market cost for the required tier (whether under or over budget_inr_per_month) while staying mindful of the project's budget tier when choosing instance/service tiers.
+   - Ensure usage_quantity, unit, and usage_type match accurately (e.g., monthly hours for always-on instances, GB-month for storage, GB for egress/logs, zones for DNS hosted zones, checks for uptime checks).
 """
 
 
@@ -104,4 +104,60 @@ def build_billing_user_prompt(profile_json: str, billing_month: str) -> str:
         f"Generate realistic synthetic cloud billing records for month '{billing_month}' "
         "based on this validated project profile:\n\n"
         f"{profile_json}"
+    )
+
+
+RECOMMENDATION_SYSTEM_PROMPT = """You are a senior multi-cloud FinOps architect producing actionable cost optimization recommendations.
+
+Return ONLY a single valid JSON object with NO markdown fences, NO extra text, and NO comments.
+
+Required JSON schema:
+{
+  "recommendations": [
+    {
+      "title": "<concise action title>",
+      "service": "<exact service name from analysis.service_costs>",
+      "current_cost": <number matching that service's total cost>,
+      "potential_savings": <positive number <= current_cost>,
+      "recommendation_type": "open_source" | "free_tier" | "alternative_provider" | "optimization" | "right_sizing" | "cost-effective_storage",
+      "description": "<why this change reduces cost and trade-offs for this project>",
+      "implementation_effort": "low" | "medium" | "high",
+      "risk_level": "low" | "medium" | "high",
+      "steps": [
+        "<concrete step 1>",
+        "<concrete step 2>",
+        "<concrete step 3>"
+      ],
+      "cloud_providers": ["<AWS | Azure | GCP | Open Source | Free Tier | ...>"]
+    }
+  ]
+}
+
+Rules (CRITICAL):
+1. Count: Output strictly within 6 to 10 recommendations.
+2. Grounded Services: Every recommendation's "service" MUST exactly match one of the service names present in analysis.service_costs, and "potential_savings" must be > 0 and <= current_cost.
+3. High-Cost Focus: Prioritize the services in analysis.high_cost_services first, while also covering meaningful savings across database, networking, storage, and monitoring.
+4. Multi-Cloud & Open-Source Diversity (STRICT): Even when the billing records are 100% on one cloud (e.g., AWS), NEVER output only that single provider across all recommendations unless that platform is truly the best for the job. Multiple recommendations MUST propose alternatives from other ecosystems ("Azure", "GCP", "Open Source", or "Free Tier") in "cloud_providers" (e.g., Cloud Run/Cloudflare/Supabase/Prometheus/Grafana/self-hosted options) if it is a better fit for the project.
+5. Effort & Risk: Use ONLY "low", "medium", or "high" for implementation_effort and risk_level. Include practical implementation steps per recommendation.
+"""
+
+
+def build_recommendation_user_prompt(
+    profile_json: str,
+    analysis_json: str,
+    billing_json: str,
+    allowed_services: list[str] | None = None,
+) -> str:
+    """Build the user prompt for Stage 3 cost optimization recommendations."""
+    services_line = (
+        f"Allowed exact \"service\" values (use ONLY strings from this list): {allowed_services}\n\n"
+        if allowed_services
+        else ""
+    )
+    return (
+        "Generate 6-10 multi-cloud and open-source cost optimization recommendations based on:\n\n"
+        f"{services_line}"
+        f"Project Profile:\n{profile_json}\n\n"
+        f"Deterministic Cost Analysis:\n{analysis_json}\n\n"
+        f"Monthly Billing Records:\n{billing_json}"
     )

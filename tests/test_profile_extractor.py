@@ -195,5 +195,44 @@ def test_extract_profile_from_file_and_http_error(tmp_path: Path) -> None:
     )
     client = LLMClient(settings, session=session)
 
-    with pytest.raises(LLMRequestError, match="HTTP 401: Invalid API key"):
+    with pytest.raises(LLMRequestError, match=r"HTTP 401.*Invalid API key"):
         extract_profile_from_file(desc_path, client, settings.project_profile_path)
+
+
+def test_llm_client_fails_immediately_on_timeout_and_503(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+
+    timeout_session = Mock(spec=requests.Session)
+    timeout_session.post.side_effect = requests.Timeout("read timed out")
+    with pytest.raises(LLMRequestError, match="timed out after 10s"):
+        LLMClient(settings, session=timeout_session).chat_json("sys", "user")
+    assert timeout_session.post.call_count == 1
+
+    busy_session = Mock(spec=requests.Session)
+    busy_session.post.return_value = _mock_http_response(503, {"error": {"message": "High demand"}})
+    with pytest.raises(LLMRequestError, match=r"HTTP 503.*High demand"):
+        LLMClient(settings, session=busy_session).chat_json("sys", "user")
+    assert busy_session.post.call_count == 1
+
+
+def test_llm_client_includes_reasoning_effort_only_when_configured(tmp_path: Path) -> None:
+    base_settings = _make_settings(tmp_path)
+    session = Mock(spec=requests.Session)
+    session.post.return_value = _mock_http_response(
+        200, {"choices": [{"message": {"content": '{"ok": true}'}}]}
+    )
+
+    LLMClient(base_settings, session=session).chat_json("sys", "user")
+    assert "reasoning_effort" not in session.post.call_args.kwargs["json"]
+
+    reasoning_settings = Settings(
+        llm_base_url=base_settings.llm_base_url,
+        llm_api_key=base_settings.llm_api_key,
+        llm_model="openai/gpt-oss-20b",
+        llm_timeout_seconds=10,
+        llm_temperature=0.1,
+        data_dir=base_settings.data_dir,
+        llm_reasoning_effort="low",
+    )
+    LLMClient(reasoning_settings, session=session).chat_json("sys", "user")
+    assert session.post.call_args.kwargs["json"]["reasoning_effort"] == "low"

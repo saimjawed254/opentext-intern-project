@@ -23,3 +23,7 @@ class ProfileExtractionError(CostOptimizerError):
 
 class BillingGenerationError(CostOptimizerError):
     """Raised when synthetic billing generation cannot proceed or save."""
+
+
+class CostAnalysisError(CostOptimizerError):
+    """Raised when cost analysis or recommendation generation cannot proceed."""

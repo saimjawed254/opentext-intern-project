@@ -65,7 +65,7 @@ class LLMClient:
         user_prompt: str,
         json_mode: bool = True,
     ) -> Any:
-        """Send a chat completion request and return parsed JSON.
+        """Send a single chat completion request and return parsed JSON.
 
         Raises:
             LLMRequestError: On network, timeout, HTTP, or envelope format errors.
@@ -74,6 +74,7 @@ class LLMClient:
         headers = {
             "Authorization": f"Bearer {self._settings.llm_api_key}",
             "Content-Type": "application/json",
+            "Connection": "close",
         }
         payload: dict[str, Any] = {
             "model": self._settings.llm_model,
@@ -85,6 +86,8 @@ class LLMClient:
         }
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
+        if self._settings.llm_reasoning_effort:
+            payload["reasoning_effort"] = self._settings.llm_reasoning_effort
 
         connect_timeout = min(10, self._settings.llm_timeout_seconds)
         try:
@@ -96,7 +99,8 @@ class LLMClient:
             )
         except requests.Timeout as exc:
             raise LLMRequestError(
-                f"LLM request timed out after {self._settings.llm_timeout_seconds}s."
+                f"LLM request timed out after {self._settings.llm_timeout_seconds}s "
+                f"(model: {self._settings.llm_model})."
             ) from exc
         except requests.RequestException as exc:
             raise LLMRequestError(f"Network error calling LLM endpoint: {exc}") from exc
@@ -104,7 +108,8 @@ class LLMClient:
         if response.status_code >= 400:
             detail = _extract_http_error_detail(response)
             raise LLMRequestError(
-                f"LLM API returned HTTP {response.status_code}: {detail}"
+                f"LLM API returned HTTP {response.status_code} "
+                f"(model: {self._settings.llm_model}): {detail}"
             )
 
         content = _extract_message_content(response)
