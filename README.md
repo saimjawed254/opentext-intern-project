@@ -124,7 +124,7 @@ A complete reference run (Food Delivery App, ₹50,000/month budget) is stored i
 - [`samples/cost_optimization_report.json`](samples/cost_optimization_report.json) — Deterministic cost breakdown + multi-cloud recommendations
 - [`samples/cost_optimization_report.html`](samples/cost_optimization_report.html) — Open in any browser to inspect the interactive FinOps dashboard
 
-*(Active runs create timestamped folders inside `data/<project-slug>_<timestamp>/`, which is gitignored so your interactive workspaces stay separate from submitted sample files.)*
+*(Active runs create timestamped folders inside `data/<project-slug>_<timestamp>/`, which is gitignored so the interactive workspaces stay separate from submitted sample files.)*
 
 ---
 
@@ -142,4 +142,5 @@ pytest -v
 
 - **Python 3.12**, **`requests`**, **`python-dotenv`**, **`pytest`** — Core CLI runtime, HTTP integration, `.env` configuration, and unit testing.
 - **Groq / OpenAI-Compatible Chat Completions API** (`openai/gpt-oss-20b`, configurable for Gemini / Hugging Face / OpenRouter) — LLM-powered profile extraction, synthetic billing generation, and multi-cloud cost optimization recommendations.
-- **Antigravity AI Coding Assistant (Google Deepmind)** — Assisted interactively with modular architecture planning, prompt engineering refinements, HTML report templating, debugging, and unit test scaffolding.
+- **Groq API (`openai/gpt-oss-20b` via OpenAI-compatible `/chat/completions`)** —I used this instead of the Hugging Face Inference API since Hugging Face removed its free tier recently.
+- **Antigravity AI Coding Assistant (Gemini Hydrogen Free Tier)** — Assisted interactively with modular architecture planning, prompt engineering refinements, HTML report templating, debugging, and unit test scaffolding.

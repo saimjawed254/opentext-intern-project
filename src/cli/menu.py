@@ -598,10 +598,16 @@ def _print_startup_screen(
 ) -> None:
     output_fn("=== AI-Powered Cloud Cost Optimizer ===")
     if shortcut_map:
+        total_incomplete = sum(
+            1 for p in projects if p.state in {"profile_ready", "billing_ready"}
+        )
         output_fn("\nActive / Incomplete Projects (type letter to resume):")
         for letter, project in shortcut_map.items():
             stage_text = _STAGE_DESCRIPTIONS.get(project.state, project.state)
             output_fn(f"  [{letter}] {project.name} | {project.created_label} | {stage_text}")
+        if total_incomplete > len(shortcut_map):
+            remaining = total_incomplete - len(shortcut_map)
+            output_fn(f"  ... and {remaining} more (use Option 2 to browse all)")
 
     opt2_tag, opt34_tag = _startup_menu_tags(projects, active_settings=active_settings)
     output_fn("\nMenu options:")

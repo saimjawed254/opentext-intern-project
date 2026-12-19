@@ -404,3 +404,32 @@ def test_option_2_on_completed_project_confirms_before_rerunning(tmp_path: Path)
     joined = "\n".join(outputs)
     assert session.post.call_count == 0
     assert "Goodbye!" in joined
+
+
+def test_startup_caps_incomplete_shortcuts_at_26_and_notes_overflow(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    for i in range(28):
+        proj_dir = settings.data_dir / f"proj-{i:02d}_20261219-10{i:02d}00"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        profile_path = proj_dir / "project_profile.json"
+        profile_path.write_text(json.dumps(_sample_profile(f"Proj {i:02d}")), encoding="utf-8")
+        ts = 1_700_000_000 + i * 10
+        os.utime(profile_path, (ts, ts))
+
+    session = Mock(spec=requests.Session)
+    inputs = iter(["5"])
+    outputs: list[str] = []
+
+    run_continuous_cli(
+        settings=settings,
+        llm_client=LLMClient(settings, session=session),
+        input_fn=lambda _: next(inputs),
+        output_fn=outputs.append,
+    )
+
+    joined = "\n".join(outputs)
+    assert "[a] Proj 27 |" in joined
+    assert "[z] Proj 02 |" in joined
+    assert "Proj 01" not in joined
+    assert "Proj 00" not in joined
+    assert "... and 2 more (use Option 2 to browse all)" in joined
