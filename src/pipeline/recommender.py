@@ -69,7 +69,7 @@ def run_complete_cost_analysis(
     analysis_json = json.dumps(analysis.to_dict(), indent=2, ensure_ascii=False)
     billing_json = json.dumps([r.to_dict() for r in records], indent=2, ensure_ascii=False)
 
-    raw_recs = llm_client.chat_json(
+    recommendations = llm_client.chat_validated_json(
         system_prompt=RECOMMENDATION_SYSTEM_PROMPT,
         user_prompt=build_recommendation_user_prompt(
             profile_json=profile_json,
@@ -77,8 +77,8 @@ def run_complete_cost_analysis(
             billing_json=billing_json,
             allowed_services=list(analysis.service_costs.keys()),
         ),
+        validator=lambda raw: validate_recommendations(raw, analysis.service_costs),
     )
-    recommendations = validate_recommendations(raw_recs, analysis.service_costs)
     summary = summarize_recommendations(recommendations, analysis)
 
     report = CostOptimizationReport(

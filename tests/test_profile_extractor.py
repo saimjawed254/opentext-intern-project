@@ -197,6 +197,47 @@ def test_extract_profile_from_file_and_http_error(tmp_path: Path) -> None:
 
     with pytest.raises(LLMRequestError, match=r"HTTP 401.*Invalid API key"):
         extract_profile_from_file(desc_path, client, settings.project_profile_path)
+    assert session.post.call_count == 1
+
+
+def test_chat_validated_json_retries_with_stricter_instructions_on_validation_error(
+    tmp_path: Path,
+) -> None:
+    settings = _make_settings(tmp_path)
+    invalid_resp = _mock_http_response(
+        200,
+        {"choices": [{"message": {"content": '{"name": "", "budget_inr_per_month": 0}'}}]},
+    )
+    valid_resp = _mock_http_response(
+        200,
+        {"choices": [{"message": {"content": json.dumps(_valid_profile_payload())}}]},
+    )
+
+    session = Mock(spec=requests.Session)
+    session.post.side_effect = [invalid_resp, valid_resp]
+
+    client = LLMClient(settings, session=session)
+    profile = extract_project_profile("Ecommerce tool with React and Node.js, budget 3k.", client, settings)
+
+    assert profile.name == "Ecommerce Tool"
+    assert session.post.call_count == 2
+    retry_payload = session.post.call_args_list[1].kwargs["json"]
+    retry_user_prompt = retry_payload["messages"][1]["content"]
+    assert "RETRY WITH STRICTER INSTRUCTIONS" in retry_user_prompt
+
+
+def test_chat_validated_json_fails_after_exhausting_retry(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    bad_resp_1 = _mock_http_response(200, {"choices": [{"message": {"content": "not json"}}]})
+    bad_resp_2 = _mock_http_response(200, {"choices": [{"message": {"content": "still not json"}}]})
+
+    session = Mock(spec=requests.Session)
+    session.post.side_effect = [bad_resp_1, bad_resp_2]
+
+    client = LLMClient(settings, session=session)
+    with pytest.raises(LLMResponseError, match="not valid JSON"):
+        extract_project_profile("Build a notes app", client, settings)
+    assert session.post.call_count == 2
 
 
 def test_llm_client_fails_immediately_on_timeout_and_503(tmp_path: Path) -> None:

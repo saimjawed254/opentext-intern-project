@@ -1,5 +1,5 @@
-We are building a f ood delivery app f or 10,000 users per month.
+We are building a food delivery app for 10,000 users per month.
 Budget: ₹50,000 per month.
-Tech stack: Node.js backend, PostgreSQL database, object storage f or images, monitoring, and
+Tech stack: Node.js backend, PostgreSQL database, object storage for images, monitoring, and
 basic analytics.
-Non-f unctional requirements: scalability, cost ef f iciency, uptime monitoring
+Non-functional requirements: scalability, cost efficiency, uptime monitoring

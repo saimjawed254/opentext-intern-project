@@ -1,19 +1,34 @@
-"""Continuous, checkpoint-resumable CLI workflow (with optional `--menu` fallback)."""
+"""Sequential CLI workflow with timestamped project folders and an on-demand context menu."""
 
 import json
+from string import ascii_lowercase
 from typing import Callable
 
 from src.core.config import Settings, load_settings
 from src.core.exceptions import CostOptimizerError
 from src.core.llm_client import LLMClient
 from src.core.models import BillingRecord, CostOptimizationReport, ProjectProfile
+from src.core.storage import (
+    SavedProject,
+    detect_session_state,
+    discover_saved_projects,
+)
 from src.pipeline.billing_generator import generate_mock_billing, load_project_profile
-from src.pipeline.cost_analyzer import load_mock_billing
-from src.pipeline.profile_extractor import extract_project_profile
+from src.pipeline.profile_extractor import (
+    extract_project_profile,
+    extract_project_profile_to_new_folder,
+)
 from src.pipeline.recommender import load_cost_report, run_complete_cost_analysis
+from src.pipeline.report_exporter import export_html_report
 
 InputFn = Callable[[str], str]
 OutputFn = Callable[[str], None]
+
+_STAGE_DESCRIPTIONS: dict[str, str] = {
+    "profile_ready": "Step 1/3 done | Next: Step 2 (Synthetic Billing)",
+    "billing_ready": "Step 2/3 done | Next: Step 3 (Cost Analysis)",
+    "report_ready": "Complete (Analysis & Report ready)",
+}
 
 
 def read_multiline_description(
@@ -34,7 +49,6 @@ def read_multiline_description(
         lines = [initial_line]
 
     consecutive_empty = 0
-
     while True:
         try:
             line = input_fn("")
@@ -67,7 +81,8 @@ def print_project_profile(
     """Display the extracted project profile and saved file paths."""
     output_fn("\n--- Extracted Project Profile ---")
     output_fn(json.dumps(profile.to_dict(), indent=2, ensure_ascii=False))
-    output_fn(f"\nSaved description -> {settings.project_description_path}")
+    output_fn(f"\nProject folder    -> {settings.data_dir}")
+    output_fn(f"Saved description -> {settings.project_description_path}")
     output_fn(f"Saved profile     -> {settings.project_profile_path}\n")
 
 
@@ -87,7 +102,7 @@ def print_billing_summary(
     settings: Settings,
     output_fn: OutputFn = print,
 ) -> None:
-    """Display PDF-style synthetic billing JSON and category percentage breakdown."""
+    """Display synthetic billing JSON and category percentage breakdown."""
     total_cost = round(sum(r.cost_inr for r in records), 2)
     budget_status = _format_budget_status(total_cost, profile.budget_inr_per_month)
 
@@ -117,38 +132,31 @@ def print_cost_analysis(
     settings: Settings,
     output_fn: OutputFn = print,
 ) -> None:
-    """Display PDF-style cost analysis JSON and savings target summary."""
+    """Display concise deterministic cost analysis summary (before full recommendations JSON)."""
     analysis = report.analysis
     summary = report.summary
     status = _format_budget_status(analysis.total_monthly_cost, analysis.budget)
     optimized_cost = round(analysis.total_monthly_cost - summary.total_potential_savings, 2)
 
-    output_fn(f"\n--- Cost Analysis: {report.project_name} ---")
-    output_fn(f"Budget Status : {status}")
+    output_fn(f"\n--- Cost Analysis Summary: {report.project_name} ---")
+    output_fn(f"Budget Status   : {status}")
     output_fn(
-        f"Savings       : INR {summary.total_potential_savings:.2f} "
-        f"({summary.savings_percentage:.2f}% off Synthetic Billing: "
-        f"INR {analysis.total_monthly_cost:.2f} -> INR {optimized_cost:.2f})\n"
+        f"Savings Target  : INR {summary.total_potential_savings:.2f} "
+        f"({summary.savings_percentage:.2f}% off INR {analysis.total_monthly_cost:.2f} -> INR {optimized_cost:.2f})"
     )
-    output_fn(
-        json.dumps(
-            {
-                "project_name": report.project_name,
-                "analysis": analysis.to_dict(),
-                "summary": summary.to_dict(),
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
+    high_cost_str = ", ".join(
+        f"{svc} (INR {cost})" for svc, cost in analysis.high_cost_services.items()
     )
-    output_fn(f"\nSaved report -> {settings.cost_report_path}\n")
+    if high_cost_str:
+        output_fn(f"Top Cost Drivers: {high_cost_str}")
+    output_fn(f"Saved report    -> {settings.cost_report_path}")
 
 
 def print_recommendations(
     report: CostOptimizationReport,
     output_fn: OutputFn = print,
 ) -> None:
-    """Display full PDF-style cost optimization report JSON (Pages 3-6)."""
+    """Display full cost optimization report JSON."""
     summary = report.summary
     total_billing = report.analysis.total_monthly_cost
     optimized_billing = round(total_billing - summary.total_potential_savings, 2)
@@ -166,47 +174,78 @@ def print_recommendations(
 
 
 def _clear_downstream_artifacts(settings: Settings) -> None:
-    """Remove stale billing and report files when a brand-new project profile is entered."""
+    """Remove stale billing and report files when regenerating earlier stages."""
     settings.mock_billing_path.unlink(missing_ok=True)
     settings.cost_report_path.unlink(missing_ok=True)
+    settings.report_html_path.unlink(missing_ok=True)
 
 
-def detect_session_state(settings: Settings) -> str:
-    """Detect the furthest completed stage saved on disk."""
-    if not settings.project_profile_path.is_file():
-        return "empty"
-    if not settings.mock_billing_path.is_file():
-        return "profile_ready"
-    if not settings.cost_report_path.is_file():
-        return "billing_ready"
-    return "report_ready"
+def _prompt_yes_no(
+    prompt: str,
+    input_fn: InputFn,
+    output_fn: OutputFn,
+    default: bool = True,
+) -> bool:
+    while True:
+        try:
+            answer = input_fn(prompt).strip().lower()
+        except EOFError:
+            return False
+
+        if answer == "":
+            return default
+        if answer in {"y", "yes"}:
+            return True
+        if answer in {"n", "no"}:
+            return False
+        output_fn("[Invalid choice] Please enter 'y' or 'n'.")
 
 
-def _describe_saved_session(settings: Settings, state: str, output_fn: OutputFn) -> None:
-    project_name = "Saved project"
+def _ask_continue_or_menu(prompt: str, input_fn: InputFn) -> str:
+    """Return `'menu'` if user asks for the menu (`m`/`menu`), otherwise `'continue'`."""
     try:
-        project_name = load_project_profile(settings.project_profile_path).name
-    except CostOptimizerError:
-        pass
-
-    saved_parts = ["Profile"]
-    if state in {"billing_ready", "report_ready"}:
-        saved_parts.append("Billing")
-    if state == "report_ready":
-        saved_parts.append("Report")
-
-    folder = settings.data_dir.name or str(settings.data_dir)
-    output_fn(f"\n[Saved in {folder}/: {project_name} | {', '.join(saved_parts)}]")
+        answer = input_fn(prompt).strip().lower()
+    except EOFError:
+        return "eof"
+    if answer in {"m", "menu"}:
+        return "menu"
+    return "continue"
 
 
-def handle_enter_description(
-    settings: Settings,
+def _refine_profile_loop(
+    description: str,
     llm_client: LLMClient,
-    input_fn: InputFn = input,
-    output_fn: OutputFn = print,
+    project_settings: Settings,
+    input_fn: InputFn,
+    output_fn: OutputFn,
+) -> None:
+    while True:
+        try:
+            clarification = input_fn(
+                "Accept these assumptions? Press Enter to confirm, "
+                "or type clarifications (e.g., users, database, cloud): "
+            ).strip()
+        except EOFError:
+            return
+
+        if not clarification:
+            output_fn("\n[Confirmed] Project profile finalized.\n")
+            return
+
+        description = f"{description}\n\nAdditional clarifications:\n- {clarification}"
+        output_fn("\nUpdating project profile with your clarifications...")
+        profile = extract_project_profile(description, llm_client, project_settings)
+        _clear_downstream_artifacts(project_settings)
+        print_project_profile(profile, project_settings, output_fn=output_fn)
+
+
+def _run_step_1_new_project(
+    base_settings: Settings,
+    llm_client: LLMClient,
+    input_fn: InputFn,
+    output_fn: OutputFn,
     initial_line: str | None = None,
-) -> ProjectProfile | None:
-    """Step 1: Collect description, extract profile, and allow assumption refinement."""
+) -> Settings | None:
     description = read_multiline_description(
         input_fn=input_fn,
         output_fn=output_fn,
@@ -217,147 +256,456 @@ def handle_enter_description(
         return None
 
     output_fn("\n[Step 1/3] Extracting project profile via LLM...")
-    profile = extract_project_profile(description, llm_client, settings)
-    _clear_downstream_artifacts(settings)
-    print_project_profile(profile, settings, output_fn=output_fn)
-
-    while True:
-        try:
-            clarification = input_fn(
-                "Accept these assumptions? Press Enter to continue, "
-                "or type clarifications (e.g., users, database, cloud): "
-            ).strip()
-        except EOFError:
-            break
-
-        if not clarification:
-            output_fn("\n[Confirmed] Project profile finalized.\n")
-            break
-
-        description = f"{description}\n\nAdditional clarifications:\n- {clarification}"
-        output_fn("\nUpdating project profile with your clarifications...")
-        profile = extract_project_profile(description, llm_client, settings)
-        _clear_downstream_artifacts(settings)
-        print_project_profile(profile, settings, output_fn=output_fn)
-
-    return profile
+    profile, project_settings = extract_project_profile_to_new_folder(
+        description=description,
+        llm_client=llm_client,
+        base_settings=base_settings,
+    )
+    print_project_profile(profile, project_settings, output_fn=output_fn)
+    _refine_profile_loop(description, llm_client, project_settings, input_fn, output_fn)
+    return project_settings
 
 
-def _confirm_proceed_to_step_3(
+def _run_step_2(
+    project_settings: Settings,
+    llm_client: LLMClient,
+    output_fn: OutputFn,
+) -> None:
+    output_fn("[Step 2/3] Generating realistic synthetic billing via LLM...")
+    profile, records = generate_mock_billing(llm_client=llm_client, settings=project_settings)
+    print_billing_summary(profile, records, project_settings, output_fn=output_fn)
+
+
+def _run_step_3(
+    project_settings: Settings,
+    llm_client: LLMClient,
+    output_fn: OutputFn,
+) -> CostOptimizationReport:
+    output_fn("[Step 3/3] Analyzing costs and generating multi-cloud recommendations via LLM...")
+    _, _, report, _ = run_complete_cost_analysis(llm_client=llm_client, settings=project_settings)
+    print_cost_analysis(report, project_settings, output_fn=output_fn)
+    print_recommendations(report, output_fn=output_fn)
+    return report
+
+
+def _print_saved_files_summary(
+    project_settings: Settings,
+    project_name: str,
+    output_fn: OutputFn,
+) -> None:
+    """Print a final summary listing all saved artifacts in the project folder."""
+    output_fn(f"=== All Files Saved: {project_name} ===")
+    output_fn(f"  Project Folder : {project_settings.data_dir}")
+    if project_settings.project_description_path.is_file():
+        output_fn(f"  Description    : {project_settings.project_description_path}")
+    if project_settings.project_profile_path.is_file():
+        output_fn(f"  Profile        : {project_settings.project_profile_path}")
+    if project_settings.mock_billing_path.is_file():
+        output_fn(f"  Billing        : {project_settings.mock_billing_path}")
+    if project_settings.cost_report_path.is_file():
+        output_fn(f"  Report (JSON)  : {project_settings.cost_report_path}")
+    if project_settings.report_html_path.is_file():
+        output_fn(f"  Report (HTML)  : {project_settings.report_html_path}")
+    output_fn("")
+
+
+def _export_and_print_summary(
+    project_settings: Settings,
+    output_fn: OutputFn,
+) -> None:
+    report, html_path = export_html_report(project_settings)
+    summary = report.summary
+    optimized_cost = round(report.analysis.total_monthly_cost - summary.total_potential_savings, 2)
+    output_fn(f"\n--- Exported Cost Optimization Report: {report.project_name} ---")
+    output_fn(
+        f"Savings Summary : INR {summary.total_potential_savings:.2f} "
+        f"({summary.savings_percentage:.2f}% off INR {report.analysis.total_monthly_cost:.2f} -> INR {optimized_cost:.2f})"
+    )
+    output_fn(f"HTML Report     -> {html_path}\n")
+    _print_saved_files_summary(project_settings, report.project_name, output_fn)
+
+
+def _run_sequential_project(
+    project_settings: Settings,
+    base_settings: Settings,
+    llm_client: LLMClient,
     input_fn: InputFn,
     output_fn: OutputFn,
-) -> bool:
+    just_finished_step_1: bool = False,
+    offer_export_first: bool = False,
+) -> None:
+    """Advance a project sequentially (`1 -> 2 -> 3 -> Export HTML`), opening context menu on `'m'`."""
+    active = project_settings
+
+    while True:
+        state = detect_session_state(active)
+
+        if state == "profile_ready":
+            if just_finished_step_1:
+                just_finished_step_1 = False
+                nav = _ask_continue_or_menu(
+                    "Press Enter to continue to Step 2 (Billing), or 'm' for menu: ",
+                    input_fn,
+                )
+                if nav == "eof":
+                    output_fn("\n[Paused] Progress saved.\n")
+                    return
+                if nav == "menu":
+                    next_action = _open_context_menu(active, base_settings, llm_client, input_fn, output_fn)
+                    if next_action is None:
+                        return
+                    active, just_finished_step_1 = next_action
+                    continue
+
+            _run_step_2(active, llm_client, output_fn)
+            state = "billing_ready"
+
+        if state == "billing_ready":
+            nav = _ask_continue_or_menu(
+                "Press Enter to continue to Step 3 (Analysis), or 'm' for menu: ",
+                input_fn,
+            )
+            if nav == "eof":
+                output_fn("\n[Paused] Progress saved.\n")
+                return
+            if nav == "menu":
+                next_action = _open_context_menu(active, base_settings, llm_client, input_fn, output_fn)
+                if next_action is None:
+                    return
+                active, just_finished_step_1 = next_action
+                continue
+
+            _run_step_3(active, llm_client, output_fn)
+            offer_export_first = True
+            state = "report_ready"
+
+        if state == "report_ready":
+            if offer_export_first or not active.report_html_path.is_file():
+                offer_export_first = False
+                nav = _ask_continue_or_menu(
+                    "Press Enter to export HTML report, or 'm' for menu: ",
+                    input_fn,
+                )
+                if nav == "eof":
+                    report = load_cost_report(active.cost_report_path)
+                    _print_saved_files_summary(active, report.project_name, output_fn)
+                    return
+                if nav == "menu":
+                    next_action = _open_context_menu(active, base_settings, llm_client, input_fn, output_fn)
+                    if next_action is None:
+                        return
+                    active, just_finished_step_1 = next_action
+                    continue
+                _export_and_print_summary(active, output_fn)
+
+            nav = _ask_continue_or_menu(
+                "Done! Press Enter to exit, or 'm' for menu: ",
+                input_fn,
+            )
+            if nav != "menu":
+                output_fn("\nGoodbye!")
+                return
+            next_action = _open_context_menu(active, base_settings, llm_client, input_fn, output_fn)
+            if next_action is None:
+                return
+            active, just_finished_step_1 = next_action
+
+
+def _open_context_menu(
+    active: Settings,
+    base_settings: Settings,
+    llm_client: LLMClient,
+    input_fn: InputFn,
+    output_fn: OutputFn,
+) -> tuple[Settings, bool] | None:
+    """Display ONLY actions valid at the project's current checkpoint.
+
+    Returns:
+        `(project_settings, just_finished_step_1)` to continue sequential flow,
+        or `None` when the user exits.
+    """
+    while True:
+        state = detect_session_state(active)
+        profile = load_project_profile(active.project_profile_path)
+
+        if state == "profile_ready":
+            output_fn(f"\n--- Menu | {profile.name} (Step 1/3 complete) ---")
+            output_fn("  1. Continue to Step 2 (Synthetic Billing)")
+            output_fn("  2. Refine project profile clarifications")
+            output_fn("  3. Start a new project")
+            output_fn("  4. Exit")
+            choice = _read_menu_choice(4, input_fn, output_fn)
+            if choice is None or choice == "4":
+                output_fn("\nGoodbye!")
+                return None
+            if choice == "1":
+                return active, False
+            if choice == "2":
+                existing_desc = (
+                    active.project_description_path.read_text(encoding="utf-8").strip()
+                    if active.project_description_path.is_file()
+                    else profile.description
+                )
+                _refine_profile_loop(existing_desc, llm_client, active, input_fn, output_fn)
+                continue
+            if choice == "3":
+                new_settings = _run_step_1_new_project(base_settings, llm_client, input_fn, output_fn)
+                if new_settings is not None:
+                    return new_settings, True
+                continue
+
+        elif state == "billing_ready":
+            output_fn(f"\n--- Menu | {profile.name} (Step 2/3 complete) ---")
+            output_fn("  1. Continue to Step 3 (Cost Analysis & Recommendations)")
+            output_fn("  2. Regenerate Synthetic Billing (Step 2)")
+            output_fn("  3. Start a new project")
+            output_fn("  4. Exit")
+            choice = _read_menu_choice(4, input_fn, output_fn)
+            if choice is None or choice == "4":
+                output_fn("\nGoodbye!")
+                return None
+            if choice == "1":
+                _run_step_3(active, llm_client, output_fn)
+                return active, False
+            if choice == "2":
+                _clear_downstream_artifacts(active)
+                _run_step_2(active, llm_client, output_fn)
+                return active, False
+            if choice == "3":
+                new_settings = _run_step_1_new_project(base_settings, llm_client, input_fn, output_fn)
+                if new_settings is not None:
+                    return new_settings, True
+                continue
+
+        else:  # report_ready
+            output_fn(f"\n--- Menu | {profile.name} (Complete) ---")
+            output_fn("  1. View Recommendations (JSON)")
+            output_fn("  2. Export Report (HTML)")
+            output_fn("  3. Re-run Cost Analysis (Step 3)")
+            output_fn("  4. Regenerate Billing & Analysis (Steps 2-3)")
+            output_fn("  5. Start a new project")
+            output_fn("  6. Exit")
+            choice = _read_menu_choice(6, input_fn, output_fn)
+            if choice is None or choice == "6":
+                output_fn("\nGoodbye!")
+                return None
+            if choice == "1":
+                report = load_cost_report(active.cost_report_path)
+                print_recommendations(report, output_fn=output_fn)
+                return active, False
+            if choice == "2":
+                _export_and_print_summary(active, output_fn)
+                return active, False
+            if choice == "3":
+                _run_step_3(active, llm_client, output_fn)
+                return active, False
+            if choice == "4":
+                _clear_downstream_artifacts(active)
+                _run_step_2(active, llm_client, output_fn)
+                return active, False
+            if choice == "5":
+                new_settings = _run_step_1_new_project(base_settings, llm_client, input_fn, output_fn)
+                if new_settings is not None:
+                    return new_settings, True
+                continue
+
+
+def _read_menu_choice(
+    max_option: int,
+    input_fn: InputFn,
+    output_fn: OutputFn,
+) -> str | None:
     while True:
         try:
-            answer = (
-                input_fn(
-                    "Press Enter to proceed to Step 3 (Cost Analysis & Recommendations), "
-                    "or type 'n' to stop here [Y/n]: "
-                )
+            raw = input_fn(f"\nSelect an option (1-{max_option}): ").strip().lower()
+        except EOFError:
+            return None
+        if raw in {"q", "quit", "exit"}:
+            return str(max_option)
+        if raw.isdigit() and 1 <= int(raw) <= max_option:
+            return raw
+        output_fn(f"[Invalid choice] Enter a number from 1 to {max_option}.")
+
+
+def _incomplete_shortcut_map(projects: list[SavedProject]) -> dict[str, SavedProject]:
+    incomplete = [p for p in projects if p.state in {"profile_ready", "billing_ready"}]
+    return {
+        letter: project
+        for letter, project in zip(ascii_lowercase, incomplete)
+    }
+
+
+def _select_project_from_list(
+    candidates: list[SavedProject],
+    heading: str,
+    input_fn: InputFn,
+    output_fn: OutputFn,
+) -> Settings | None:
+    if not candidates:
+        return None
+
+    output_fn(f"\n{heading}")
+    for idx, project in enumerate(candidates, start=1):
+        stage_text = _STAGE_DESCRIPTIONS.get(project.state, project.state)
+        output_fn(f"  {idx}. {project.name} ({project.created_label}) - {stage_text}")
+
+    while True:
+        try:
+            raw = input_fn(f"Select project (1-{len(candidates)}, or Enter to cancel): ").strip()
+        except EOFError:
+            return None
+        if not raw:
+            return None
+        if raw.isdigit() and 1 <= int(raw) <= len(candidates):
+            return candidates[int(raw) - 1].settings
+        output_fn(f"[Invalid choice] Enter a number from 1 to {len(candidates)}.")
+
+
+def _startup_menu_tags(
+    projects: list[SavedProject],
+    active_settings: Settings | None = None,
+) -> tuple[str, str]:
+    """Build concise inline status hints for options 2, 3, and 4."""
+    if not projects:
+        return " (needs Option 1)", " (needs Option 2)"
+
+    incomplete = [p for p in projects if p.state in {"profile_ready", "billing_ready"}]
+    completed = [p for p in projects if p.state == "report_ready"]
+
+    if active_settings is not None:
+        state = detect_session_state(active_settings)
+        if state == "profile_ready":
+            opt2_tag = " (next: Step 2)"
+        elif state == "billing_ready":
+            opt2_tag = " (next: Step 3)"
+        elif state == "report_ready":
+            opt2_tag = ""
+        else:
+            opt2_tag = ""
+        opt34_tag = "" if state == "report_ready" else " (needs Step 3)"
+        return opt2_tag, opt34_tag
+
+    opt2_tag = " (select active project)" if incomplete else ""
+    opt34_tag = "" if completed else " (needs Step 3)"
+    return opt2_tag, opt34_tag
+
+
+def _print_startup_screen(
+    projects: list[SavedProject],
+    shortcut_map: dict[str, SavedProject],
+    output_fn: OutputFn,
+    active_settings: Settings | None = None,
+) -> None:
+    output_fn("=== AI-Powered Cloud Cost Optimizer ===")
+    if shortcut_map:
+        output_fn("\nActive / Incomplete Projects (type letter to resume):")
+        for letter, project in shortcut_map.items():
+            stage_text = _STAGE_DESCRIPTIONS.get(project.state, project.state)
+            output_fn(f"  [{letter}] {project.name} | {project.created_label} | {stage_text}")
+
+    opt2_tag, opt34_tag = _startup_menu_tags(projects, active_settings=active_settings)
+    output_fn("\nMenu options:")
+    output_fn("  1. Enter new project description.")
+    output_fn(f"  2. Run Complete Cost Analysis.{opt2_tag}")
+    output_fn(f"  3. View Recommendations.{opt34_tag}")
+    output_fn(f"  4. Export Report.{opt34_tag}")
+    output_fn("  5. Exit.")
+
+
+def _handle_completed_startup_action(
+    target_settings: Settings,
+    action: str,
+    base_settings: Settings,
+    llm_client: LLMClient,
+    input_fn: InputFn,
+    output_fn: OutputFn,
+) -> None:
+    """Execute View (3) or Export (4) on a completed project, offering export/menu or clean exit."""
+    report = load_cost_report(target_settings.cost_report_path)
+    if action == "3":
+        print_recommendations(report, output_fn=output_fn)
+        _print_saved_files_summary(target_settings, report.project_name, output_fn)
+        try:
+            next_input = (
+                input_fn("Type 'e' to export HTML report, 'm' for menu, or press Enter to exit: ")
                 .strip()
                 .lower()
             )
         except EOFError:
-            return False
-
-        if answer in {"", "y", "yes"}:
-            return True
-        if answer in {"n", "no"}:
-            return False
-        output_fn("[Invalid choice] Enter 'y' to run Step 3 or 'n' to stop here.")
-
-
-def _run_from_stage(
-    state: str,
-    settings: Settings,
-    llm_client: LLMClient,
-    input_fn: InputFn = input,
-    output_fn: OutputFn = print,
-    initial_line: str | None = None,
-) -> None:
-    """Execute the pipeline from `state`, confirming with the user before Step 3."""
-    if state == "empty":
-        profile = handle_enter_description(
-            settings=settings,
-            llm_client=llm_client,
-            input_fn=input_fn,
-            output_fn=output_fn,
-            initial_line=initial_line,
-        )
-        if profile is None:
+            next_input = ""
+        if next_input in {"e", "export"}:
+            _export_and_print_summary(target_settings, output_fn)
+            nav = _ask_continue_or_menu("All done! Press Enter to exit, or type 'm' for menu: ", input_fn)
+            if nav != "menu":
+                output_fn("\nGoodbye!")
+                return
+        elif next_input in {"m", "menu"}:
+            pass
+        else:
+            output_fn("\nGoodbye!")
             return
-        state = "profile_ready"
-
-    if state == "profile_ready":
-        output_fn("[Step 2/3] Generating realistic synthetic billing via LLM...")
-        profile, records = generate_mock_billing(llm_client=llm_client, settings=settings)
-        print_billing_summary(profile, records, settings, output_fn=output_fn)
-        if not _confirm_proceed_to_step_3(input_fn, output_fn):
-            output_fn(
-                "\n[Paused] Synthetic billing is saved. "
-                "Re-run and type 'r' anytime to resume at Step 3.\n"
-            )
+    else:
+        _export_and_print_summary(target_settings, output_fn)
+        nav = _ask_continue_or_menu("Done! Press Enter to exit, or 'm' for menu: ", input_fn)
+        if nav != "menu":
+            output_fn("\nGoodbye!")
             return
-        state = "billing_ready"
-    elif state == "billing_ready":
-        profile = load_project_profile(settings.project_profile_path)
-        records = load_mock_billing(settings.mock_billing_path)
-        print_billing_summary(profile, records, settings, output_fn=output_fn)
 
-    if state == "billing_ready":
-        output_fn("[Step 3/3] Analyzing costs and generating multi-cloud recommendations via LLM...")
-        _, _, report, _ = run_complete_cost_analysis(llm_client=llm_client, settings=settings)
-        print_cost_analysis(report, settings, output_fn=output_fn)
-        print_recommendations(report, output_fn=output_fn)
+    next_action = _open_context_menu(target_settings, base_settings, llm_client, input_fn, output_fn)
+    if next_action is None:
         return
-
-    if state == "report_ready":
-        output_fn("\nLoading completed session report...")
-        report = load_cost_report(settings.cost_report_path)
-        print_cost_analysis(report, settings, output_fn=output_fn)
-        print_recommendations(report, output_fn=output_fn)
-
-
-def _print_main_menu(output_fn: OutputFn) -> None:
-    output_fn("Menu options:")
-    output_fn("  1. Enter new project description.")
-    output_fn("  2. Run Complete Cost Analysis.")
-    output_fn("  3. View Recommendations.")
-    output_fn("  4. Export Report.")
-    output_fn("  5. Exit.")
+    active, just_finished_step_1 = next_action
+    _run_sequential_project(
+        project_settings=active,
+        base_settings=base_settings,
+        llm_client=llm_client,
+        input_fn=input_fn,
+        output_fn=output_fn,
+        just_finished_step_1=just_finished_step_1,
+    )
 
 
-def _handle_menu_choice(
-    choice: str,
-    settings: Settings,
+def _resume_project(
+    project_settings: Settings,
+    base_settings: Settings,
     llm_client: LLMClient,
     input_fn: InputFn,
     output_fn: OutputFn,
 ) -> bool:
-    """Handle numbered menu options 1-5. Returns False when the user chooses to exit."""
-    if choice == "1":
-        handle_enter_description(
-            settings=settings,
-            llm_client=llm_client,
+    """Resume an incomplete project or ask before overwriting a completed project. Returns True if run finished."""
+    state = detect_session_state(project_settings)
+    profile = load_project_profile(project_settings.project_profile_path)
+    stage_text = _STAGE_DESCRIPTIONS.get(state, state)
+
+    offer_export = False
+    if state == "report_ready":
+        if not _prompt_yes_no(
+            f"\nReport already exists for '{profile.name}'. Re-run analysis? [y/N]: ",
             input_fn=input_fn,
             output_fn=output_fn,
-        )
-    elif choice == "2":
-        handle_run_complete_analysis(
-            settings=settings,
-            llm_client=llm_client,
-            output_fn=output_fn,
-        )
-    elif choice == "3":
-        handle_view_recommendations(
-            settings=settings,
-            output_fn=output_fn,
-        )
-    elif choice == "4":
-        output_fn("\n[Coming Soon] Report export will be added in Module 4.\n")
-    elif choice in {"5", "0", "q", "quit", "exit"}:
-        output_fn("\nGoodbye!")
-        return False
+            default=False,
+        ):
+            output_fn("")
+            return False
+        _run_step_3(project_settings, llm_client, output_fn)
+        offer_export = True
+    else:
+        output_fn(f"\nResuming '{profile.name}' ({stage_text}) -> {project_settings.data_dir}")
+        if state == "profile_ready":
+            _run_step_2(project_settings, llm_client, output_fn)
+        elif state == "billing_ready":
+            _run_step_3(project_settings, llm_client, output_fn)
+            offer_export = True
+
+    _run_sequential_project(
+        project_settings=project_settings,
+        base_settings=base_settings,
+        llm_client=llm_client,
+        input_fn=input_fn,
+        output_fn=output_fn,
+        just_finished_step_1=False,
+        offer_export_first=offer_export,
+    )
     return True
 
 
@@ -367,106 +715,147 @@ def run_continuous_cli(
     input_fn: InputFn = input,
     output_fn: OutputFn = print,
 ) -> None:
-    """Run startup menu with continuous flow, direct idea typing, and checkpoint resume."""
-    output_fn("=== AI-Powered Cloud Cost Optimizer ===")
-    _print_main_menu(output_fn)
-    state = detect_session_state(settings)
+    """Startup prompt leading cleanly into sequential pipeline execution."""
+    projects = discover_saved_projects(settings)
+    shortcut_map = _incomplete_shortcut_map(projects)
+    _print_startup_screen(projects, shortcut_map, output_fn)
 
     try:
-        if state != "empty":
-            _describe_saved_session(settings, state, output_fn)
-            output_fn(
-                "Select (1-5), type 'r' to resume saved step, "
-                "or start typing a new project idea:"
-            )
-        else:
-            output_fn(
-                "\nSelect (1-5), or start typing your project description "
-                "(finish with 'END' or double Enter):"
-            )
-
         while True:
+            if shortcut_map:
+                prompt = (
+                    "\nSelect (1-5), type an incomplete project letter, "
+                    "or start typing a new project description: "
+                )
+            else:
+                prompt = (
+                    "\nSelect (1-5), or start typing your project description "
+                    "(finish with 'END' or double Enter): "
+                )
+
             try:
-                first_line = input_fn("")
+                raw_input = input_fn(prompt)
             except EOFError:
                 output_fn("\nGoodbye!")
                 return
 
-            cmd = first_line.strip().lower()
-            if cmd in {"1", "2", "3", "4", "5", "0", "q", "quit", "exit"}:
-                try:
-                    keep_running = _handle_menu_choice(
-                        choice=cmd,
-                        settings=settings,
-                        llm_client=llm_client,
-                        input_fn=input_fn,
-                        output_fn=output_fn,
-                    )
-                except CostOptimizerError as exc:
-                    output_fn(f"\n[Error] {exc}\n")
-                    keep_running = True
+            cmd = raw_input.strip().lower()
+            if cmd in {"5", "0", "q", "quit", "exit"}:
+                output_fn("\nGoodbye!")
+                return
 
-                if not keep_running:
-                    return
-                _print_main_menu(output_fn)
-                output_fn("\nSelect an option (1-5):")
-                continue
-
-            if state != "empty" and cmd in {"r", "resume", "c", "continue"}:
-                _run_from_stage(
-                    state=state,
-                    settings=settings,
+            if cmd in shortcut_map:
+                _resume_project(
+                    project_settings=shortcut_map[cmd].settings,
+                    base_settings=settings,
                     llm_client=llm_client,
                     input_fn=input_fn,
                     output_fn=output_fn,
                 )
                 return
 
-            initial_line = first_line if first_line.strip() else None
-            _run_from_stage(
-                state="empty",
-                settings=settings,
-                llm_client=llm_client,
-                input_fn=input_fn,
-                output_fn=output_fn,
-                initial_line=initial_line,
-            )
-            return
+            if cmd == "1" or cmd == "" or len(raw_input.strip().split()) >= 2:
+                initial_line = None if cmd in {"1", ""} else raw_input
+                project_settings = _run_step_1_new_project(
+                    base_settings=settings,
+                    llm_client=llm_client,
+                    input_fn=input_fn,
+                    output_fn=output_fn,
+                    initial_line=initial_line,
+                )
+                if project_settings is not None:
+                    _run_sequential_project(
+                        project_settings=project_settings,
+                        base_settings=settings,
+                        llm_client=llm_client,
+                        input_fn=input_fn,
+                        output_fn=output_fn,
+                        just_finished_step_1=True,
+                    )
+                    return
+                continue
+
+            if cmd == "2":
+                if not projects:
+                    output_fn("\n[Locked] No saved project found. Run Option 1 first.")
+                    continue
+                incomplete = [p for p in projects if p.state in {"profile_ready", "billing_ready"}]
+                target = _select_project_from_list(
+                    incomplete or projects,
+                    heading="Active projects:" if incomplete else "Saved completed projects:",
+                    input_fn=input_fn,
+                    output_fn=output_fn,
+                )
+                if target is None:
+                    continue
+                if _resume_project(
+                    project_settings=target,
+                    base_settings=settings,
+                    llm_client=llm_client,
+                    input_fn=input_fn,
+                    output_fn=output_fn,
+                ):
+                    return
+                continue
+
+            if cmd in {"3", "4"}:
+                if not projects:
+                    output_fn("\n[Locked] No project found. Run Option 1 and Option 2 first.")
+                    continue
+                completed = [p for p in projects if p.state == "report_ready"]
+                target = _select_project_from_list(
+                    completed or projects,
+                    heading="Completed projects:" if completed else "Saved projects:",
+                    input_fn=input_fn,
+                    output_fn=output_fn,
+                )
+                if target is None:
+                    continue
+
+                state = detect_session_state(target)
+                if state == "report_ready":
+                    _handle_completed_startup_action(
+                        target_settings=target,
+                        action=cmd,
+                        base_settings=settings,
+                        llm_client=llm_client,
+                        input_fn=input_fn,
+                        output_fn=output_fn,
+                    )
+                    return
+
+                profile = load_project_profile(target.project_profile_path)
+                action_word = "view recommendations" if cmd == "3" else "export report"
+                if state == "billing_ready":
+                    output_fn(
+                        f"\n[Locked] Cannot {action_word} for '{profile.name}' yet "
+                        "(stopped after Step 2; Step 3 has not run)."
+                    )
+                    if _prompt_yes_no(
+                        f"Run Step 3 now so you can {action_word}? [Y/n]: ",
+                        input_fn=input_fn,
+                        output_fn=output_fn,
+                        default=True,
+                    ):
+                        _run_step_3(target, llm_client, output_fn)
+                        if cmd == "4":
+                            _export_and_print_summary(target, output_fn)
+                            _run_sequential_project(target, settings, llm_client, input_fn, output_fn)
+                        else:
+                            _run_sequential_project(target, settings, llm_client, input_fn, output_fn, offer_export_first=True)
+                        return
+                else:
+                    output_fn(
+                        f"\n[Locked] Cannot {action_word} for '{profile.name}' yet. "
+                        "Run Option 2 first."
+                    )
+                continue
+
+            output_fn("\n[Invalid choice] Enter 1-5, an incomplete project letter, or your project idea.")
     except KeyboardInterrupt:
-        output_fn("\n\n[Paused] Progress saved. Re-run and type 'r' to continue from your last step.")
+        output_fn("\n\n[Paused] Progress saved. Re-run to resume from Incomplete Projects.")
     except CostOptimizerError as exc:
-        output_fn(f"\n[Error] {exc}")
-        output_fn("[Tip] Re-run and type 'r' to resume from your last saved step or start fresh.\n")
-
-
-def handle_run_complete_analysis(
-    settings: Settings,
-    llm_client: LLMClient,
-    output_fn: OutputFn = print,
-) -> None:
-    """Menu option 2 handler: reuse or generate billing, analyze costs, and generate recommendations."""
-    if settings.mock_billing_path.is_file():
-        output_fn(f"\nReusing existing billing file -> {settings.mock_billing_path}")
-        output_fn("Running cost analysis and generating multi-cloud recommendations via LLM...")
-    else:
-        output_fn("\nGenerating synthetic billing and running complete cost analysis via LLM...")
-
-    profile, records, report, generated_new_billing = run_complete_cost_analysis(
-        llm_client=llm_client,
-        settings=settings,
-    )
-    if generated_new_billing:
-        print_billing_summary(profile, records, settings, output_fn=output_fn)
-    print_cost_analysis(report, settings, output_fn=output_fn)
-
-
-def handle_view_recommendations(
-    settings: Settings,
-    output_fn: OutputFn = print,
-) -> None:
-    """Menu option 3 handler: load saved report and display all recommendations."""
-    report = load_cost_report(settings.cost_report_path)
-    print_recommendations(report, output_fn=output_fn)
+        output_fn(f"\n[Error] {exc}\n")
 
 
 def run_cli(
@@ -475,29 +864,63 @@ def run_cli(
     input_fn: InputFn = input,
     output_fn: OutputFn = print,
 ) -> None:
-    """Optional menu-driven CLI loop (invoked via `--menu`)."""
+    """Classic repeating numbered menu loop (invoked via `--menu`)."""
+    active_settings: Settings | None = None
+
     while True:
-        output_fn("=== AI-Powered Cloud Cost Optimizer ===")
-        _print_main_menu(output_fn)
+        projects = discover_saved_projects(settings)
+        shortcut_map = _incomplete_shortcut_map(projects)
+        _print_startup_screen(projects, shortcut_map, output_fn, active_settings=active_settings)
 
         try:
-            choice = input_fn("\nSelect an option (1-5): ").strip().lower()
+            choice = input_fn("\nSelect an option (1-5 or incomplete letter): ").strip().lower()
         except EOFError:
-            output_fn("\nExiting.")
-            break
+            output_fn("\nGoodbye!")
+            return
 
         try:
-            keep_running = _handle_menu_choice(
-                choice=choice,
-                settings=settings,
-                llm_client=llm_client,
-                input_fn=input_fn,
-                output_fn=output_fn,
-            )
-            if not keep_running:
-                break
-            if choice not in {"1", "2", "3", "4"}:
-                output_fn("\n[Invalid choice] Please enter a number from 1 to 5.\n")
+            if choice in {"5", "0", "q", "quit", "exit"}:
+                output_fn("\nGoodbye!")
+                return
+            if choice in shortcut_map:
+                _resume_project(shortcut_map[choice].settings, settings, llm_client, input_fn, output_fn)
+                active_settings = shortcut_map[choice].settings
+                continue
+            if choice == "1":
+                new_proj = _run_step_1_new_project(settings, llm_client, input_fn, output_fn)
+                if new_proj is not None:
+                    active_settings = new_proj
+                    _run_sequential_project(new_proj, settings, llm_client, input_fn, output_fn, just_finished_step_1=True)
+                continue
+            if choice == "2":
+                target = active_settings if (active_settings and detect_session_state(active_settings) != "empty") else _select_project_from_list(
+                    projects, "Select project:", input_fn, output_fn
+                )
+                if target is None:
+                    output_fn("\n[Locked] No project found. Run Option 1 first.\n")
+                else:
+                    _resume_project(target, settings, llm_client, input_fn, output_fn)
+                    active_settings = target
+                continue
+            if choice in {"3", "4"}:
+                completed = [p for p in projects if p.state == "report_ready"]
+                target = active_settings if (active_settings and detect_session_state(active_settings) == "report_ready") else _select_project_from_list(
+                    completed or projects, "Select project:", input_fn, output_fn
+                )
+                if target is None:
+                    output_fn("\n[Locked] No project found. Run Option 1 and Option 2 first.\n")
+                elif detect_session_state(target) == "report_ready":
+                    if choice == "3":
+                        print_recommendations(load_cost_report(target.cost_report_path), output_fn=output_fn)
+                    else:
+                        _export_and_print_summary(target, output_fn)
+                    active_settings = target
+                else:
+                    profile = load_project_profile(target.project_profile_path)
+                    output_fn(f"\n[Locked] Complete Step 3 for '{profile.name}' first (Option 2).\n")
+                continue
+
+            output_fn("\n[Invalid choice] Please enter a number from 1 to 5.\n")
         except CostOptimizerError as exc:
             output_fn(f"\n[Error] {exc}\n")
 

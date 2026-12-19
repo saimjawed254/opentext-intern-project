@@ -6,7 +6,7 @@ from src.core.config import Settings
 from src.core.exceptions import ProfileExtractionError
 from src.core.llm_client import LLMClient
 from src.core.models import ProjectProfile
-from src.core.storage import write_json
+from src.core.storage import allocate_project_dir, write_json
 from src.pipeline.prompts import PROFILE_SYSTEM_PROMPT, build_profile_user_prompt
 
 
@@ -30,11 +30,11 @@ def _run_extraction(
     llm_client: LLMClient,
     output_path: Path,
 ) -> ProjectProfile:
-    raw_response = llm_client.chat_json(
+    profile = llm_client.chat_validated_json(
         system_prompt=PROFILE_SYSTEM_PROMPT,
         user_prompt=build_profile_user_prompt(description),
+        validator=ProjectProfile.from_dict,
     )
-    profile = ProjectProfile.from_dict(raw_response)
     save_project_profile(profile, output_path)
     return profile
 
@@ -50,6 +50,27 @@ def extract_project_profile(
     """
     save_project_description(description, settings.project_description_path)
     return _run_extraction(description, llm_client, settings.project_profile_path)
+
+
+def extract_project_profile_to_new_folder(
+    description: str,
+    llm_client: LLMClient,
+    base_settings: Settings,
+) -> tuple[ProjectProfile, Settings]:
+    """Extract a project profile via LLM and store artifacts in a new `<name>_<timestamp>` folder."""
+    if not isinstance(description, str) or not description.strip():
+        raise ProfileExtractionError("Project description cannot be empty.")
+
+    profile = llm_client.chat_validated_json(
+        system_prompt=PROFILE_SYSTEM_PROMPT,
+        user_prompt=build_profile_user_prompt(description),
+        validator=ProjectProfile.from_dict,
+    )
+    project_dir = allocate_project_dir(base_settings.data_dir, profile.name)
+    project_settings = base_settings.with_data_dir(project_dir)
+    save_project_description(description, project_settings.project_description_path)
+    save_project_profile(profile, project_settings.project_profile_path)
+    return profile, project_settings
 
 
 def extract_profile_from_file(

@@ -3,7 +3,7 @@
 import json
 import re
 import socket
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 import requests
 import urllib3.util.connection
@@ -11,6 +11,7 @@ import urllib3.util.connection
 from src.core.config import Settings
 from src.core.exceptions import LLMRequestError, LLMResponseError
 
+T = TypeVar("T")
 _CODE_FENCE_PATTERN = re.compile(r"^```(?:json)?\s*\n(.*?)\n```\s*$", re.DOTALL | re.IGNORECASE)
 
 
@@ -114,6 +115,41 @@ class LLMClient:
 
         content = _extract_message_content(response)
         return parse_json_content(content)
+
+    def chat_validated_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        validator: Callable[[Any], T],
+        max_retries: int = 1,
+        json_mode: bool = True,
+    ) -> T:
+        """Request JSON from the LLM and retry with stricter error feedback on schema/JSON errors.
+
+        Only retries `LLMResponseError` (malformed JSON or schema validation failure);
+        network/HTTP/configuration `LLMRequestError` failures still surface immediately.
+        """
+        attempt_prompt = user_prompt
+        for attempt in range(max_retries + 1):
+            try:
+                raw_response = self.chat_json(
+                    system_prompt=system_prompt,
+                    user_prompt=attempt_prompt,
+                    json_mode=json_mode,
+                )
+                return validator(raw_response)
+            except LLMResponseError as exc:
+                if attempt >= max_retries:
+                    raise
+                attempt_prompt = (
+                    f"{user_prompt}\n\n"
+                    "RETRY WITH STRICTER INSTRUCTIONS:\n"
+                    f"Your previous output failed JSON/schema validation with error: {exc}\n"
+                    "Fix that exact violation and return ONLY a single valid JSON object "
+                    "strictly matching the required schema, with NO markdown fences or extra text."
+                )
+
+        raise AssertionError("Unreachable")
 
 
 def _extract_http_error_detail(response: requests.Response) -> str:

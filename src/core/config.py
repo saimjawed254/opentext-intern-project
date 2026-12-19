@@ -1,6 +1,6 @@
 """Application configuration loaded from environment variables and `.env`."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 
@@ -51,6 +51,15 @@ class Settings:
     def cost_report_path(self) -> Path:
         """Path to the generated cost optimization report JSON file."""
         return self.data_dir / "cost_optimization_report.json"
+
+    @property
+    def report_html_path(self) -> Path:
+        """Path to the exported self-contained HTML cost optimization report."""
+        return self.data_dir / "cost_optimization_report.html"
+
+    def with_data_dir(self, data_dir: Path) -> "Settings":
+        """Return a copy of Settings scoped to a specific project directory."""
+        return replace(self, data_dir=data_dir)
 
 
 def _parse_int(value: str, env_name: str) -> int:

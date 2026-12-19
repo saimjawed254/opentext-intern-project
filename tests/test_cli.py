@@ -1,6 +1,7 @@
-"""Unit tests for the interactive CLI menu, multi-line input, and confirmation loop."""
+"""Unit tests for sequential CLI flow, `'m'` context menu, and timestamped project folders."""
 
 import json
+import os
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -14,6 +15,7 @@ from src.cli.menu import (
 )
 from src.core.config import Settings
 from src.core.llm_client import LLMClient
+from src.core.storage import discover_saved_projects
 
 
 def _make_settings(tmp_path: Path) -> Settings:
@@ -23,7 +25,7 @@ def _make_settings(tmp_path: Path) -> Settings:
         llm_model="test-model",
         llm_timeout_seconds=10,
         llm_temperature=0.1,
-        data_dir=tmp_path / "samples",
+        data_dir=tmp_path / "data",
     )
 
 
@@ -33,7 +35,7 @@ def _sample_profile(name: str = "Blog Platform", hosting: str = "AWS") -> dict[s
         "budget_inr_per_month": 5000,
         "budget_source": "user_provided",
         "budget_note": "Extracted from user prompt.",
-        "description": "A Django blog.",
+        "description": "A scalable Django blog platform.",
         "tech_stack": {"backend": "django", "hosting": hosting.lower()},
         "non_functional_requirements": ["Cost efficiency"],
         "scale_assumptions": {
@@ -49,178 +51,6 @@ def _sample_profile(name: str = "Blog Platform", hosting: str = "AWS") -> dict[s
             "monitoring": "Basic uptime and error logs (inferred)",
         },
     }
-
-
-def test_read_multiline_description_stops_on_end() -> None:
-    lines = iter(["Line one", "", "Line two", "END"])
-    result = read_multiline_description(input_fn=lambda _: next(lines), output_fn=lambda _: None)
-    assert result == "Line one\n\nLine two"
-
-
-def test_read_multiline_description_stops_on_double_enter() -> None:
-    lines = iter(["Build an app with React.", "", ""])
-    result = read_multiline_description(input_fn=lambda _: next(lines), output_fn=lambda _: None)
-    assert result == "Build an app with React."
-
-
-def test_run_cli_option_1_confirms_on_enter(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
-    settings.mock_billing_path.write_text("[]", encoding="utf-8")
-    settings.cost_report_path.write_text("{}", encoding="utf-8")
-
-    response = Mock(spec=requests.Response)
-    response.status_code = 200
-    response.json.return_value = {
-        "choices": [{"message": {"content": json.dumps(_sample_profile())}}]
-    }
-    session = Mock(spec=requests.Session)
-    session.post.return_value = response
-
-    inputs = iter(["1", "A Django blog hosted on AWS. Budget 5k.", "END", "", "5"])
-    outputs: list[str] = []
-
-    run_cli(
-        settings=settings,
-        llm_client=LLMClient(settings, session=session),
-        input_fn=lambda _: next(inputs),
-        output_fn=outputs.append,
-    )
-
-    joined = "\n".join(outputs)
-    assert '"name": "Blog Platform"' in joined
-    assert "[Confirmed] Project profile finalized." in joined
-    assert session.post.call_count == 1
-    assert settings.project_description_path.is_file()
-    assert settings.project_profile_path.is_file()
-    assert not settings.mock_billing_path.exists()
-    assert not settings.cost_report_path.exists()
-
-
-def test_run_cli_option_1_refines_when_user_adds_clarification(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
-    first_resp = Mock(spec=requests.Response)
-    first_resp.status_code = 200
-    first_resp.json.return_value = {
-        "choices": [{"message": {"content": json.dumps(_sample_profile(hosting="cloud-agnostic"))}}]
-    }
-    second_resp = Mock(spec=requests.Response)
-    second_resp.status_code = 200
-    second_resp.json.return_value = {
-        "choices": [{"message": {"content": json.dumps(_sample_profile(hosting="GCP"))}}]
-    }
-
-    session = Mock(spec=requests.Session)
-    session.post.side_effect = [first_resp, second_resp]
-
-    inputs = iter(["1", "A Django blog. Budget 5k.", "END", "Use GCP and ~10k users", "", "5"])
-    outputs: list[str] = []
-
-    run_cli(
-        settings=settings,
-        llm_client=LLMClient(settings, session=session),
-        input_fn=lambda _: next(inputs),
-        output_fn=outputs.append,
-    )
-
-    joined = "\n".join(outputs)
-    assert session.post.call_count == 2
-    assert '"hosting_preference": "GCP"' in joined
-    saved_desc = settings.project_description_path.read_text(encoding="utf-8")
-    assert "Use GCP and ~10k users" in saved_desc
-
-
-def test_run_cli_missing_prerequisites_and_coming_soon(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
-    session = Mock(spec=requests.Session)
-    inputs = iter(["2", "3", "4", "99", "5"])
-    outputs: list[str] = []
-
-    run_cli(
-        settings=settings,
-        llm_client=LLMClient(settings, session=session),
-        input_fn=lambda _: next(inputs),
-        output_fn=outputs.append,
-    )
-
-    joined = "\n".join(outputs)
-    assert "Run Option 1 first" in joined
-    assert "Run Option 2 first" in joined
-    assert "[Coming Soon]" in joined
-    assert "[Invalid choice]" in joined
-    assert "Goodbye!" in joined
-
-
-def test_run_cli_options_2_and_3_complete_analysis_and_view_all(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
-    settings.project_profile_path.write_text(
-        json.dumps(_sample_profile(), indent=2),
-        encoding="utf-8",
-    )
-
-    cats = ["compute", "database", "storage", "networking", "monitoring"]
-    billing_records = [
-        {
-            "month": "2026-12",
-            "category": cats[i % 5],
-            "service": f"AWS-{cats[i % 5]}",
-            "resource_id": f"res-{i + 1:02d}",
-            "region": "ap-south-1",
-            "usage_type": "on-demand",
-            "usage_quantity": 100,
-            "unit": "hours",
-            "cost_inr": 400,
-            "desc": f"Item {i + 1}",
-        }
-        for i in range(12)
-    ]
-    settings.mock_billing_path.write_text(json.dumps(billing_records), encoding="utf-8")
-
-    recs_payload = {
-        "recommendations": [
-            {
-                "title": f"Save on {cats[i % 5]} #{i + 1}",
-                "service": f"AWS-{cats[i % 5]}",
-                "current_cost": 800,
-                "potential_savings": 200,
-                "recommendation_type": "optimization",
-                "description": f"Optimize {cats[i % 5]} usage.",
-                "implementation_effort": "low",
-                "risk_level": "low",
-                "steps": ["Step A", "Step B"],
-                "cloud_providers": ["AWS", "GCP"] if i % 2 == 0 else ["Azure", "Open Source"],
-            }
-            for i in range(6)
-        ]
-    }
-    response = Mock(spec=requests.Response)
-    response.status_code = 200
-    response.json.return_value = {
-        "choices": [{"message": {"content": json.dumps(recs_payload)}}]
-    }
-    session = Mock(spec=requests.Session)
-    session.post.return_value = response
-
-    inputs = iter(["2", "3", "5"])
-    outputs: list[str] = []
-
-    run_cli(
-        settings=settings,
-        llm_client=LLMClient(settings, session=session),
-        input_fn=lambda _: next(inputs),
-        output_fn=outputs.append,
-    )
-
-    joined = "\n".join(outputs)
-    assert session.post.call_count == 1
-    assert "Reusing existing billing file" in joined
-    assert "--- Cost Analysis: Blog Platform ---" in joined
-    assert '"total_monthly_cost": 4800' in joined
-    assert "off Synthetic Billing: INR 4800.00 -> INR 3600.00" in joined
-    assert "--- Cost Optimization Report (6 recommendations) ---" in joined
-    assert '"title": "Save on compute #6"' in joined
-    assert settings.cost_report_path.is_file()
 
 
 def _http_json_response(payload: dict[str, object]) -> Mock:
@@ -270,6 +100,18 @@ def _sample_recs_payload() -> dict[str, object]:
     }
 
 
+def test_read_multiline_description_stops_on_end() -> None:
+    lines = iter(["Line one", "", "Line two", "END"])
+    result = read_multiline_description(input_fn=lambda _: next(lines), output_fn=lambda _: None)
+    assert result == "Line one\n\nLine two"
+
+
+def test_read_multiline_description_stops_on_double_enter() -> None:
+    lines = iter(["Build an app with React.", "", ""])
+    result = read_multiline_description(input_fn=lambda _: next(lines), output_fn=lambda _: None)
+    assert result == "Build an app with React."
+
+
 def test_detect_session_state_progression(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
     assert detect_session_state(settings) == "empty"
@@ -285,23 +127,24 @@ def test_detect_session_state_progression(tmp_path: Path) -> None:
     assert detect_session_state(settings) == "report_ready"
 
 
-def test_run_continuous_cli_fresh_session_runs_all_three_stages(tmp_path: Path) -> None:
+def test_sequential_new_project_runs_without_midway_menus(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
     session = Mock(spec=requests.Session)
     session.post.side_effect = [
-        _http_json_response(_sample_profile()),
+        _http_json_response(_sample_profile("Direct App")),
         _http_json_response({"records": _sample_billing_payload()}),
         _http_json_response(_sample_recs_payload()),
     ]
 
-    # Step 1 description -> END -> Enter (confirm profile) -> 'y' (proceed to Step 3)
-    inputs = iter(["A Django blog hosted on AWS. Budget 5k.", "END", "", "y"])
+    # Direct idea -> confirm profile ("") -> Step 2 ("") -> Step 3 ("") -> Export HTML ("") -> exit ("")
+    inputs = iter(["Build a direct CLI app", "END", "", "", "", "", ""])
+    prompts: list[str] = []
     outputs: list[str] = []
 
     run_continuous_cli(
         settings=settings,
         llm_client=LLMClient(settings, session=session),
-        input_fn=lambda _: next(inputs),
+        input_fn=lambda p: (prompts.append(p), next(inputs))[1],
         output_fn=outputs.append,
     )
 
@@ -310,53 +153,44 @@ def test_run_continuous_cli_fresh_session_runs_all_three_stages(tmp_path: Path) 
     assert "[Step 1/3]" in joined
     assert "[Step 2/3]" in joined
     assert "[Step 3/3]" in joined
-    assert '"resource_id": "res-01"' in joined
-    assert "Category Percentage Breakdown:" in joined
-    assert "--- Cost Optimization Report (6 recommendations) ---" in joined
-    assert settings.project_profile_path.is_file()
-    assert settings.mock_billing_path.is_file()
-    assert settings.cost_report_path.is_file()
+    assert "Exported Cost Optimization Report: Direct App" in joined
+    assert "=== All Files Saved: Direct App ===" in joined
+    assert "--- Menu |" not in joined
+    assert joined.count("Menu options:") == 1
+    assert "for menu:" in "\n".join(prompts)
+    assert "Goodbye!" in joined
+
+    saved = discover_saved_projects(settings)
+    assert len(saved) == 1
+    assert saved[0].folder.name.startswith("direct-app_")
+    assert saved[0].state == "report_ready"
 
 
-def test_run_continuous_cli_stops_after_step_2_when_user_declines_step_3(tmp_path: Path) -> None:
+def test_typing_m_after_step_1_and_step_2_shows_stage_aware_menu(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
     session = Mock(spec=requests.Session)
     session.post.side_effect = [
-        _http_json_response(_sample_profile()),
-        _http_json_response({"records": _sample_billing_payload()}),
-    ]
-
-    inputs = iter(["A Django blog hosted on AWS. Budget 5k.", "END", "", "n"])
-    outputs: list[str] = []
-
-    run_continuous_cli(
-        settings=settings,
-        llm_client=LLMClient(settings, session=session),
-        input_fn=lambda _: next(inputs),
-        output_fn=outputs.append,
-    )
-
-    joined = "\n".join(outputs)
-    assert session.post.call_count == 2
-    assert "[Step 2/3]" in joined
-    assert "[Paused]" in joined
-    assert "[Step 3/3]" not in joined
-    assert settings.mock_billing_path.is_file()
-    assert not settings.cost_report_path.exists()
-
-
-def test_run_continuous_cli_resumes_from_profile_ready_with_r(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
-    settings.project_profile_path.write_text(json.dumps(_sample_profile()), encoding="utf-8")
-
-    session = Mock(spec=requests.Session)
-    session.post.side_effect = [
+        _http_json_response(_sample_profile("Notes App", hosting="cloud-agnostic")),
+        _http_json_response(_sample_profile("Notes App", hosting="GCP")),
         _http_json_response({"records": _sample_billing_payload()}),
         _http_json_response(_sample_recs_payload()),
     ]
 
-    inputs = iter(["r", ""])  # 'r' to resume, Enter to proceed to Step 3
+    # Option 1 -> description -> confirm ("") -> 'm' (Step 1 menu) -> '2' (refine clarifications)
+    # -> clarification -> confirm ("") -> '1' (Continue to Step 2) -> 'm' (Step 2 menu) -> '4' (Exit)
+    inputs = iter([
+        "1",
+        "Rust notes app",
+        "END",
+        "",
+        "m",
+        "2",
+        "Use GCP",
+        "",
+        "1",
+        "m",
+        "4",
+    ])
     outputs: list[str] = []
 
     run_continuous_cli(
@@ -367,105 +201,206 @@ def test_run_continuous_cli_resumes_from_profile_ready_with_r(tmp_path: Path) ->
     )
 
     joined = "\n".join(outputs)
-    assert "[Saved in " in joined
-    assert session.post.call_count == 2
-    assert "[Step 1/3]" not in joined
-    assert "[Step 2/3]" in joined
-    assert "[Step 3/3]" in joined
+    assert session.post.call_count == 3
+    assert "--- Menu | Notes App (Step 1/3 complete) ---" in joined
+    assert "2. Refine project profile clarifications" in joined
+    assert "--- Menu | Notes App (Step 2/3 complete) ---" in joined
+    assert "1. Continue to Step 3 (Cost Analysis & Recommendations)" in joined
+    assert "Export Report" in joined[: joined.find("--- Menu | Notes App (Step 2/3 complete) ---")]
+    assert "Export Report" not in joined[joined.find("--- Menu | Notes App (Step 2/3 complete) ---"):]
+    assert "Goodbye!" in joined
+
+    saved = discover_saved_projects(settings)
+    assert len(saved) == 1
+    assert saved[0].state == "billing_ready"
+    assert "Use GCP" in saved[0].settings.project_description_path.read_text(encoding="utf-8")
 
 
-def test_run_continuous_cli_defaults_to_new_session_and_supports_exit(tmp_path: Path) -> None:
+def test_option_3_at_startup_exits_cleanly_or_opens_completed_menu_on_m(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
-    settings.project_profile_path.write_text(json.dumps(_sample_profile("Old App")), encoding="utf-8")
-    settings.mock_billing_path.write_text(json.dumps(_sample_billing_payload()), encoding="utf-8")
+    proj_dir = settings.data_dir / "done-app_20261219-090000"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    (proj_dir / "project_profile.json").write_text(json.dumps(_sample_profile("Done App")), encoding="utf-8")
+    (proj_dir / "mock_billing.json").write_text(json.dumps(_sample_billing_payload()), encoding="utf-8")
+
+    # Save valid complete report
+    recs = _sample_recs_payload()["recommendations"]
+    report_payload = {
+        "project_name": "Done App",
+        "analysis": {
+            "total_monthly_cost": 4800,
+            "budget": 5000,
+            "budget_variance": -200,
+            "service_costs": {
+                "AWS-compute": 1200,
+                "AWS-database": 1200,
+                "AWS-storage": 800,
+                "AWS-networking": 800,
+                "AWS-monitoring": 800,
+            },
+            "high_cost_services": {"AWS-compute": 1200, "AWS-database": 1200},
+            "is_over_budget": False,
+        },
+        "recommendations": recs,
+        "summary": {
+            "total_potential_savings": 1200,
+            "savings_percentage": 25.0,
+            "recommendations_count": 6,
+            "high_impact_recommendations": 0,
+        },
+    }
+    (proj_dir / "cost_optimization_report.json").write_text(json.dumps(report_payload), encoding="utf-8")
 
     session = Mock(spec=requests.Session)
-    quit_outputs: list[str] = []
-    quit_inputs = iter(["q"])
+    # Startup Option 3 -> select 1 ("Done App") -> Enter to exit immediately (no second 1-5 menu printed)
+    outputs_exit: list[str] = []
+    inputs_exit = iter(["3", "1", ""])
     run_continuous_cli(
         settings=settings,
         llm_client=LLMClient(settings, session=session),
-        input_fn=lambda _: next(quit_inputs),
-        output_fn=quit_outputs.append,
+        input_fn=lambda _: next(inputs_exit),
+        output_fn=outputs_exit.append,
     )
+    joined_exit = "\n".join(outputs_exit)
+    assert "Completed projects:" in joined_exit
+    assert "1. Done App" in joined_exit
+    assert "--- Cost Optimization Report (6 recommendations) ---" in joined_exit
+    assert "=== All Files Saved: Done App ===" in joined_exit
+    assert "--- Menu |" not in joined_exit
+    assert "Goodbye!" in joined_exit
+
+    # Startup Option 3 -> select 1 -> 'e' exports HTML right away -> "" exits
+    outputs_export: list[str] = []
+    inputs_export = iter(["3", "1", "e", ""])
+    run_continuous_cli(
+        settings=settings,
+        llm_client=LLMClient(settings, session=session),
+        input_fn=lambda _: next(inputs_export),
+        output_fn=outputs_export.append,
+    )
+    joined_export = "\n".join(outputs_export)
+    assert "--- Exported Cost Optimization Report: Done App ---" in joined_export
+    assert "=== All Files Saved: Done App ===" in joined_export
+    assert (proj_dir / "cost_optimization_report.html").is_file()
+
+    # Startup Option 3 -> select 1 -> 'm' opens Complete menu -> '2' (Export HTML) -> "" to exit
+    outputs_menu: list[str] = []
+    inputs_menu = iter(["3", "1", "m", "2", ""])
+    run_continuous_cli(
+        settings=settings,
+        llm_client=LLMClient(settings, session=session),
+        input_fn=lambda _: next(inputs_menu),
+        output_fn=outputs_menu.append,
+    )
+    joined_menu = "\n".join(outputs_menu)
+    assert "--- Menu | Done App (Complete) ---" in joined_menu
+    assert "--- Exported Cost Optimization Report: Done App ---" in joined_menu
+    assert (proj_dir / "cost_optimization_report.html").is_file()
+
+
+def test_startup_lists_multiple_incomplete_projects_and_resumes_selected_letter(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+
+    proj_a_dir = settings.data_dir / "alpha-app_20261219-100000"
+    proj_a_dir.mkdir(parents=True, exist_ok=True)
+    (proj_a_dir / "project_profile.json").write_text(json.dumps(_sample_profile("Alpha App")), encoding="utf-8")
+
+    proj_b_dir = settings.data_dir / "beta-app_20261219-110000"
+    proj_b_dir.mkdir(parents=True, exist_ok=True)
+    (proj_b_dir / "project_profile.json").write_text(json.dumps(_sample_profile("Beta App")), encoding="utf-8")
+    (proj_b_dir / "mock_billing.json").write_text(json.dumps(_sample_billing_payload()), encoding="utf-8")
+
+    os.utime(proj_b_dir / "project_profile.json", (1_700_000_100, 1_700_000_100))
+    os.utime(proj_b_dir / "mock_billing.json", (1_700_000_100, 1_700_000_100))
+    os.utime(proj_a_dir / "project_profile.json", (1_700_000_200, 1_700_000_200))
+
+    session = Mock(spec=requests.Session)
+    session.post.return_value = _http_json_response(_sample_recs_payload())
+
+    # Pick [b] (Beta App at billing_ready) -> Enter to export HTML -> Enter to exit
+    inputs = iter(["b", "", ""])
+    outputs: list[str] = []
+
+    run_continuous_cli(
+        settings=settings,
+        llm_client=LLMClient(settings, session=session),
+        input_fn=lambda _: next(inputs),
+        output_fn=outputs.append,
+    )
+
+    joined = "\n".join(outputs)
+    assert "[a] Alpha App | 2026-12-19 10:00 | Step 1/3 done | Next: Step 2 (Synthetic Billing)" in joined
+    assert "[b] Beta App | 2026-12-19 11:00 | Step 2/3 done | Next: Step 3 (Cost Analysis)" in joined
+    assert "Resuming 'Beta App'" in joined
+    assert "[Step 3/3]" in joined
+    assert session.post.call_count == 1
+    assert (proj_b_dir / "cost_optimization_report.json").is_file()
+    assert (proj_b_dir / "cost_optimization_report.html").is_file()
+
+
+def test_option_4_at_billing_ready_prompts_step_3_and_classic_menu_loops(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    proj_dir = settings.data_dir / "paused-app_20261219-120000"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    (proj_dir / "project_profile.json").write_text(json.dumps(_sample_profile("Paused App")), encoding="utf-8")
+    (proj_dir / "mock_billing.json").write_text(json.dumps(_sample_billing_payload()), encoding="utf-8")
+
+    session = Mock(spec=requests.Session)
+    session.post.return_value = _http_json_response(_sample_recs_payload())
+
+    # In --menu mode: Option 4 -> select 1 (blocked), then Option 2 -> select 1 -> Step 3 -> Export("") -> Done(""), then Option 4 exports, then Exit
+    inputs = iter(["4", "1", "2", "1", "", "", "4", "5"])
+    outputs: list[str] = []
+
+    run_cli(
+        settings=settings,
+        llm_client=LLMClient(settings, session=session),
+        input_fn=lambda _: next(inputs),
+        output_fn=outputs.append,
+    )
+
+    joined = "\n".join(outputs)
+    assert "[Locked] Complete Step 3 for 'Paused App' first (Option 2)." in joined
+    assert session.post.call_count == 1
+    assert "--- Exported Cost Optimization Report: Paused App ---" in joined
+    assert "Goodbye!" in joined
+
+
+def test_option_2_on_completed_project_confirms_before_rerunning(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    proj_dir = settings.data_dir / "done-app_20261219-090000"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    (proj_dir / "project_profile.json").write_text(json.dumps(_sample_profile("Done App")), encoding="utf-8")
+    (proj_dir / "mock_billing.json").write_text(json.dumps(_sample_billing_payload()), encoding="utf-8")
+    (proj_dir / "cost_optimization_report.json").write_text(
+        json.dumps({
+            "project_name": "Done App",
+            "analysis": {
+                "total_monthly_cost": 4800,
+                "budget": 5000,
+                "budget_variance": -200,
+                "service_costs": {"AWS-compute": 1200, "AWS-database": 1200, "AWS-storage": 800, "AWS-networking": 800, "AWS-monitoring": 800},
+                "high_cost_services": {"AWS-compute": 1200, "AWS-database": 1200},
+                "is_over_budget": False,
+            },
+            "recommendations": _sample_recs_payload()["recommendations"],
+            "summary": {"total_potential_savings": 1200, "savings_percentage": 25.0, "recommendations_count": 6, "high_impact_recommendations": 0},
+        }),
+        encoding="utf-8",
+    )
+
+    session = Mock(spec=requests.Session)
+    # Startup Option 2 -> select 1 -> Enter cancels without calling LLM -> Option 5 exits
+    inputs = iter(["2", "1", "", "5"])
+    outputs: list[str] = []
+
+    run_continuous_cli(
+        settings=settings,
+        llm_client=LLMClient(settings, session=session),
+        input_fn=lambda _: next(inputs),
+        output_fn=outputs.append,
+    )
+
+    joined = "\n".join(outputs)
     assert session.post.call_count == 0
-    assert "Goodbye!" in "\n".join(quit_outputs)
-
-    session.post.side_effect = [
-        _http_json_response(_sample_profile("New App")),
-        _http_json_response({"records": _sample_billing_payload()}),
-        _http_json_response(_sample_recs_payload()),
-    ]
-    # Pressing Enter at existing-session prompt defaults to starting a new project
-    new_inputs = iter(["", "New app description", "END", "", "y"])
-    new_outputs: list[str] = []
-    run_continuous_cli(
-        settings=settings,
-        llm_client=LLMClient(settings, session=session),
-        input_fn=lambda _: next(new_inputs),
-        output_fn=new_outputs.append,
-    )
-    assert session.post.call_count == 3
-    assert '"name": "New App"' in "\n".join(new_outputs)
-
-
-def test_run_continuous_cli_accepts_direct_idea_typing_at_startup(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
-    settings.project_profile_path.write_text(json.dumps(_sample_profile("Old App")), encoding="utf-8")
-
-    session = Mock(spec=requests.Session)
-    session.post.side_effect = [
-        _http_json_response(_sample_profile("Direct App")),
-        _http_json_response({"records": _sample_billing_payload()}),
-        _http_json_response(_sample_recs_payload()),
-    ]
-    # User starts typing the project idea directly without pressing Enter first;
-    # Enter at Step 3 gate proceeds to Step 3 by default.
-    inputs = iter(["Build a direct CLI app", "END", "", ""])
-    outputs: list[str] = []
-
-    run_continuous_cli(
-        settings=settings,
-        llm_client=LLMClient(settings, session=session),
-        input_fn=lambda _: next(inputs),
-        output_fn=outputs.append,
-    )
-
-    joined = "\n".join(outputs)
-    assert session.post.call_count == 3
-    assert '"name": "Direct App"' in joined
-    assert "[Step 3/3]" in joined
-    assert settings.project_description_path.read_text(encoding="utf-8").strip() == "Build a direct CLI app"
-
-
-def test_run_continuous_cli_shows_menu_and_handles_numbered_options(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
-    session = Mock(spec=requests.Session)
-    session.post.side_effect = [
-        _http_json_response(_sample_profile("Menu App")),
-        _http_json_response({"records": _sample_billing_payload()}),
-        _http_json_response(_sample_recs_payload()),
-    ]
-
-    inputs = iter(["1", "A menu app", "END", "", "2", "3", "4", "5"])
-    outputs: list[str] = []
-
-    run_continuous_cli(
-        settings=settings,
-        llm_client=LLMClient(settings, session=session),
-        input_fn=lambda _: next(inputs),
-        output_fn=outputs.append,
-    )
-
-    joined = "\n".join(outputs)
-    assert "1. Enter new project description." in joined
-    assert "2. Run Complete Cost Analysis." in joined
-    assert "3. View Recommendations." in joined
-    assert "4. Export Report." in joined
-    assert session.post.call_count == 3
-    assert '"name": "Menu App"' in joined
-    assert "--- Cost Optimization Report (6 recommendations) ---" in joined
-    assert "[Coming Soon]" in joined
     assert "Goodbye!" in joined

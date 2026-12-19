@@ -39,10 +39,10 @@ def generate_mock_billing(
     target_month = billing_month or datetime.now().strftime("%Y-%m")
     profile_json = json.dumps(active_profile.to_dict(), indent=2, ensure_ascii=False)
 
-    raw_response = llm_client.chat_json(
+    records = llm_client.chat_validated_json(
         system_prompt=BILLING_SYSTEM_PROMPT,
         user_prompt=build_billing_user_prompt(profile_json, target_month),
+        validator=validate_billing_records,
     )
-    records = validate_billing_records(raw_response)
     save_mock_billing(records, settings.mock_billing_path)
     return active_profile, records
